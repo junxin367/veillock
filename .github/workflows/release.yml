@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则自动使用 Cargo.toml 对应的 v<version>）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Path Cargo.toml -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "无法从 Cargo.toml 解析 version"
+          }
+          $crateVersion = $Matches[1].Trim()
+
+          if ("${{ github.event_name }}" -eq "push") {
+            $tagName = "${{ github.ref_name }}"
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.tag }}")) {
+            $tagName = "${{ inputs.tag }}".Trim()
+          } else {
+            $tagName = "v$crateVersion"
+          }
+
+          $tagVersion = $tagName.TrimStart('v', 'V')
+          if ($tagVersion -ne $crateVersion) {
+            throw "发布标签版本 ($tagName) 与 Cargo.toml 版本 ($crateVersion) 不一致，请先同步 Cargo.toml 后再打标签。"
+          }
+
+          $isPrerelease = if ($tagVersion -match '-') { "true" } else { "false" }
+          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$crateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Validated release tag=$tagName version=$crateVersion prerelease=$isPrerelease"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test -- --nocapture
+
+      - name: Build release binary, NSIS installer & checksums
+        shell: pwsh
+        run: .\scripts\build-installer.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $prerelease = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $setup = "dist/VeilLock-Setup-$ver-x64.exe"
+          $portable = "dist/VeilLock-$ver-windows-x64-portable.zip"
+          $sums = "dist/SHA256SUMS.txt"
+
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $exists = $true
+          }
+
+          if ($exists) {
+            Write-Host "Release $tag 已存在，覆盖上传构建产物..."
+            gh release upload $tag $setup $portable $sums --clobber
+          } else {
+            $args = @(
+              "release", "create", $tag,
+              $setup, $portable, $sums,
+              "--title", "VeilLock $tag",
+              "--generate-notes"
+            )
+            if ($prerelease) {
+              $args += "--prerelease"
+            }
+            & gh @args
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "发布 GitHub Release 失败（退出码 $LASTEXITCODE）"
+          }
