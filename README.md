@@ -4,8 +4,8 @@
   <p>轻量级 Windows 原生多屏隐私锁屏工具 —— 物理防窥与键鼠拦截，同时让 AI CUA 与远程桌面照常运行</p>
 
   <p>
-    <a href="https://github.com/junxin367/veillock/actions/workflows/ci.yml">
-      <img src="https://github.com/junxin367/veillock/actions/workflows/ci.yml/badge.svg" alt="CI" />
+    <a href="https://github.com/junxin367/veillock/actions/workflows/release.yml">
+      <img src="https://github.com/junxin367/veillock/actions/workflows/release.yml/badge.svg" alt="Release" />
     </a>
     <a href="https://github.com/junxin367/veillock/releases">
       <img src="https://img.shields.io/github/v/release/junxin367/veillock?include_prereleases&label=Release" alt="Latest Release" />
@@ -16,6 +16,29 @@
 </div>
 
 **VeilLock** 是一个单文件、零运行时依赖的 Rust 原生 Win32 桌面工具。当你暂时离开电脑时，它会用极简待机时钟覆盖所有物理显示器并屏蔽物理键鼠输入（仅接受盲打密码解锁），同时借助 Windows 截屏排除与硬件输入识别机制，让本机运行的 **AI CUA（如 `cua-driver`）** 与 **向日葵等远程控制工具** 继续正常截屏和模拟键鼠操作。
+
+## 效果预览
+
+### 隐私锁屏界面（物理屏幕视觉效果）
+
+| 深海极光幕（密码输入态） | 暮色山峦（待机态） |
+| :---: | :---: |
+| ![深海极光幕锁屏界面](assets/screenshots/lock-aurora.png) | ![暮色山峦锁屏界面](assets/screenshots/lock-mountains.png) |
+
+### 主控工作台（深浅主题与安全设置）
+
+| 锁屏总览与 5 套待机时钟外观 | 界面主题（霜雪明净浅色模式） |
+| :---: | :---: |
+| ![锁屏总览主界面](assets/screenshots/main-overview-dark.png) | ![界面主题浅色模式](assets/screenshots/main-theme-light.png) |
+
+<details>
+<summary>查看更多：日常与安全设置（改密、环境自检、防休眠、开机自启与在线检查更新）</summary>
+
+<br />
+
+![安全设置面板](assets/screenshots/main-settings-dark.png)
+
+</details>
 
 ## 核心特性
 
@@ -103,18 +126,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 > [!NOTE]
 > 若已手动执行过 `cargo build --release`，可传入 `-SkipBuild` 参数跳过 Rust 编译直接打包。
 
-## CI 与自动发版流程
+## 自动编译与发版流程
 
-仓库已配置两条 GitHub Actions 工作流：
+仓库配置了发版专用工作流（`.github/workflows/release.yml`），**仅在发布版本时触发自动编译**（推送形如 `v0.1.0` 的语义化版本标签，或在 GitHub Actions 页面手动触发 `workflow_dispatch`）：
 
-- **持续集成（`.github/workflows/ci.yml`）**：每次推送到 `main` 或发起 Pull Request 时，在 `windows-latest` 自动运行 `cargo fmt`、`cargo clippy`、`cargo test`、`cargo build --release` 及 NSIS 安装包构建，并上传测试产物。
-- **版本自动发布（`.github/workflows/release.yml`）**：推送形如 `v0.1.0` 的语义化版本标签（或在 Actions 页面手动触发 `workflow_dispatch`）时，自动校验标签与 `Cargo.toml` 版本一致、通过全部测试门禁、编译安装包与便携包、生成 `SHA256SUMS.txt` 并创建 GitHub Release。
+1. 校验标签版本与 `Cargo.toml` 中的 `version` 一致；
+2. 在 `windows-latest` 上执行 `cargo fmt`、`cargo clippy`、`cargo test`；
+3. 自动编译 Release 二进制、构建 NSIS 安装包与便携版 ZIP、生成 `SHA256SUMS.txt` 并发布至 GitHub Releases。
 
 发布新版本的标准步骤：
 
 ```powershell
 # 1. 更新 Cargo.toml 与 app.manifest 中的版本号并提交代码
-# 2. 打标签并推送，自动触发 Release 工作流
+# 2. 打标签并推送，自动触发 Release 工作流编译发布
 git tag v0.1.1
 git push origin v0.1.1
 ```
