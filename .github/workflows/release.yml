@@ -106,8 +106,13 @@ jobs:
             Write-Host "Release $tag 已存在，覆盖上传构建产物..."
             gh release upload $tag $setup $portable $sums --clobber
           } else {
-            $tagNotes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
-            $noteLines = @($tagNotes -split "`r?`n" | Where-Object { $_.Trim() -ne "" })
+            $tagType = (git cat-file -t "refs/tags/$tag" 2>$null | Out-String).Trim()
+            $tagNotes = ""
+            $noteLines = @()
+            if ($tagType -eq "tag") {
+              $tagNotes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+              $noteLines = @($tagNotes -split "`r?`n" | Where-Object { $_.Trim() -ne "" })
+            }
             $args = @(
               "release", "create", $tag,
               $setup, $portable, $sums,
