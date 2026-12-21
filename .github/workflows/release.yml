@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve and validate release version
         id: meta
@@ -104,12 +106,20 @@ jobs:
             Write-Host "Release $tag 已存在，覆盖上传构建产物..."
             gh release upload $tag $setup $portable $sums --clobber
           } else {
+            $tagNotes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+            $noteLines = @($tagNotes -split "`r?`n" | Where-Object { $_.Trim() -ne "" })
             $args = @(
               "release", "create", $tag,
               $setup, $portable, $sums,
-              "--title", "VeilLock $tag",
-              "--generate-notes"
+              "--title", "$tag"
             )
+            if ($noteLines.Count -gt 1) {
+              $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+              [System.IO.File]::WriteAllText($notesFile, $tagNotes, (New-Object System.Text.UTF8Encoding($false)))
+              $args += @("--notes-file", $notesFile)
+            } else {
+              $args += "--generate-notes"
+            }
             if ($prerelease) {
               $args += "--prerelease"
             }
