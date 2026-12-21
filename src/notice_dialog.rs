@@ -8,15 +8,12 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FW_NORMAL, FW_SEMIBOLD,
-    FillRect, GetDC, GetStockObject, HDC, HFONT, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, GetDC, HFONT, InvalidateRect,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -35,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
 };
 
+use crate::aa_draw::AaSurface;
 use crate::theme::{ThemePalette, active_ui_theme, rgb};
 use crate::unlock_state::VK_ESCAPE;
 use crate::win_util::{apply_window_chrome, load_app_icon, to_wide};
@@ -547,43 +545,40 @@ fn paint_notice_window(hwnd: HWND) {
         if hdc.is_null() {
             return;
         }
-        let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-        if !mem_dc.is_null() && !mem_bmp.is_null() {
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
+        if let Some(mut surface) = AaSurface::new(hdc, w, h) {
             ACTIVE_NOTICE.with(|slot| {
                 if let Some(st) = slot.borrow().as_ref() {
                     let layout = compute_notice_layout(w, h, st.secondary_label.is_some());
-                    draw_notice_surface(mem_dc, w, h, &layout, st);
+                    draw_notice_surface(&mut surface, w, h, &layout, st);
                 }
             });
-            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-        }
-        if !mem_bmp.is_null() {
-            DeleteObject(mem_bmp);
-        }
-        if !mem_dc.is_null() {
-            DeleteDC(mem_dc);
+            surface.blit_to(hdc, 0, 0);
         }
         EndPaint(hwnd, &ps);
     }
 }
 
-unsafe fn draw_notice_surface(hdc: HDC, w: i32, h: i32, layout: &NoticeLayout, st: &NoticeState) {
+unsafe fn draw_notice_surface(
+    surface: &mut AaSurface,
+    w: i32,
+    h: i32,
+    layout: &NoticeLayout,
+    st: &NoticeState,
+) {
     let sp = |v: i32| ((v as f32) * layout.scale).round() as i32;
     let pal = st.palette;
+    let hdc = surface.hdc();
 
     unsafe {
-        let bg = CreateSolidBrush(pal.win_bg);
-        let full = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        FillRect(hdc, &full, bg);
-        DeleteObject(bg);
+        surface.fill_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            pal.win_bg,
+        );
         SetBkMode(hdc, TRANSPARENT as i32);
 
         let title_font = create_font(sp(16).max(13), FW_SEMIBOLD as i32);
@@ -608,21 +603,14 @@ unsafe fn draw_notice_surface(hdc: HDC, w: i32, h: i32, layout: &NoticeLayout, s
                 "!",
             ),
         };
-        let b = CreateSolidBrush(ib_bg);
-        let p = CreatePen(PS_SOLID, 1, ib_bd);
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        Ellipse(
-            hdc,
-            layout.icon_cx - layout.icon_r,
-            layout.icon_cy - layout.icon_r,
-            layout.icon_cx + layout.icon_r,
-            layout.icon_cy + layout.icon_r,
+        surface.fill_circle(
+            layout.icon_cx as f32,
+            layout.icon_cy as f32,
+            layout.icon_r as f32,
+            ib_bg,
+            ib_bd,
+            1.0,
         );
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(b);
-        DeleteObject(p);
 
         SetTextColor(hdc, ib_txt);
         let mut irc = RECT {
@@ -654,13 +642,12 @@ unsafe fn draw_notice_surface(hdc: HDC, w: i32, h: i32, layout: &NoticeLayout, s
         );
 
         // 正文柔和卡片
-        draw_rounded_rect(
-            hdc,
+        surface.fill_rounded_rect(
             layout.body_card,
-            sp(12) * 2,
+            sp(12) as f32,
             pal.surface,
             pal.border,
-            1,
+            1.0,
         );
         SelectObject(hdc, body_font);
         SetTextColor(hdc, pal.subtext);
@@ -682,7 +669,7 @@ unsafe fn draw_notice_surface(hdc: HDC, w: i32, h: i32, layout: &NoticeLayout, s
             } else {
                 (pal.secondary_btn_bg, pal.secondary_btn_bd)
             };
-            draw_rounded_rect(hdc, sec_rc, sp(9) * 2, sb, spd, 1);
+            surface.fill_rounded_rect(sec_rc, sp(9) as f32, sb, spd, 1.0);
             SetTextColor(hdc, pal.secondary_btn_text);
             let mut s_tr = sec_rc;
             let sw = to_wide(sec_label);
@@ -721,7 +708,14 @@ unsafe fn draw_notice_surface(hdc: HDC, w: i32, h: i32, layout: &NoticeLayout, s
         } else {
             (pal.accent_left, pal.accent_right, pal.accent_border)
         };
-        draw_gradient_button(hdc, layout.primary_btn, sp(9), c1, c2, pbd);
+        surface.fill_rounded_horizontal_gradient(
+            layout.primary_btn,
+            sp(9) as f32,
+            c1,
+            c2,
+            pbd,
+            1.0,
+        );
         SetTextColor(hdc, rgb(255, 255, 255));
         let mut p_tr = layout.primary_btn;
         let pw = to_wide(&st.primary_label);
@@ -739,92 +733,6 @@ unsafe fn draw_notice_surface(hdc: HDC, w: i32, h: i32, layout: &NoticeLayout, s
         DeleteObject(btn_font);
         DeleteObject(icon_font);
     }
-}
-
-unsafe fn draw_rounded_rect(
-    hdc: HDC,
-    rc: RECT,
-    diameter: i32,
-    fill: COLORREF,
-    border: COLORREF,
-    border_width: i32,
-) {
-    unsafe {
-        let b = CreateSolidBrush(fill);
-        let p = CreatePen(PS_SOLID, border_width, border);
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        RoundRect(
-            hdc, rc.left, rc.top, rc.right, rc.bottom, diameter, diameter,
-        );
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(b);
-        DeleteObject(p);
-    }
-}
-
-unsafe fn draw_gradient_button(
-    hdc: HDC,
-    rc: RECT,
-    radius: i32,
-    left_rgb: (u8, u8, u8),
-    right_rgb: (u8, u8, u8),
-    border: COLORREF,
-) {
-    unsafe {
-        let rgn = CreateRoundRectRgn(
-            rc.left,
-            rc.top,
-            rc.right + 1,
-            rc.bottom + 1,
-            radius * 2,
-            radius * 2,
-        );
-        SelectClipRgn(hdc, rgn);
-        let w = (rc.right - rc.left).max(1);
-        let mut x = rc.left;
-        while x < rc.right {
-            let t = ((x - rc.left) as f32 / w as f32).clamp(0.0, 1.0);
-            let r = lerp_u8(left_rgb.0, right_rgb.0, t);
-            let g = lerp_u8(left_rgb.1, right_rgb.1, t);
-            let b = lerp_u8(left_rgb.2, right_rgb.2, t);
-            let brush = CreateSolidBrush(rgb(r, g, b));
-            let col = RECT {
-                left: x,
-                top: rc.top,
-                right: (x + 2).min(rc.right),
-                bottom: rc.bottom,
-            };
-            FillRect(hdc, &col, brush);
-            DeleteObject(brush);
-            x += 2;
-        }
-        SelectClipRgn(hdc, null_mut());
-        DeleteObject(rgn);
-
-        let p = CreatePen(PS_SOLID, 1, border);
-        let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let op = SelectObject(hdc, p);
-        RoundRect(
-            hdc,
-            rc.left,
-            rc.top,
-            rc.right,
-            rc.bottom,
-            radius * 2,
-            radius * 2,
-        );
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(p);
-    }
-}
-
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    ((a as f32) + (b as f32 - a as f32) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8
 }
 
 unsafe fn create_font(height: i32, weight: i32) -> HFONT {

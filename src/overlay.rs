@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::aa_draw::AaSurface;
 use crate::config::LockBackground;
 use crate::messages::{WM_APP_DISPLAY_CHANGE, WM_APP_LOCK_TICK};
 use crate::unlock_state::OverlayViewModel;
@@ -1596,6 +1597,42 @@ unsafe fn draw_clock_zone(
     }
 }
 
+/// 将已有 DC 上的指定矩形以 SDF 抗锯齿圆角重绘：先拷贝现有背景像素，再叠加圆角形状，最后写回原 DC。
+unsafe fn paint_aa_rounded_slot(
+    hdc: HDC,
+    rc: RECT,
+    radius: f32,
+    fill: COLORREF,
+    border: COLORREF,
+    border_w: f32,
+) {
+    let pad = 2;
+    let x0 = rc.left - pad;
+    let y0 = rc.top - pad;
+    let sw = (rc.right - rc.left) + pad * 2;
+    let sh = (rc.bottom - rc.top) + pad * 2;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let Some(mut surf) = AaSurface::new(hdc, sw, sh) else {
+        return;
+    };
+    surf.copy_from_dc(hdc, x0, y0);
+    surf.fill_rounded_rect(
+        RECT {
+            left: pad,
+            top: pad,
+            right: pad + (rc.right - rc.left),
+            bottom: pad + (rc.bottom - rc.top),
+        },
+        radius,
+        fill,
+        border,
+        border_w,
+    );
+    surf.blit_to(hdc, x0, y0);
+}
+
 unsafe fn draw_input_zone(hdc: HDC, w: i32, _h: i32, scale: f32, view: &OverlayViewModel) {
     let sp = |v: i32| ((v as f32) * scale).round() as i32;
     let (ar, ag, ab) = view.background.accent_rgb();
@@ -1624,15 +1661,19 @@ unsafe fn draw_input_zone(hdc: HDC, w: i32, _h: i32, scale: f32, view: &OverlayV
         } else {
             accent_border
         };
-        let slot_brush = CreateSolidBrush(rgb(13, 17, 26));
-        let slot_pen = CreatePen(PS_SOLID, sp(2).max(2), border_color);
-        let ob = SelectObject(hdc, slot_brush);
-        let op = SelectObject(hdc, slot_pen);
-        RoundRect(hdc, left, top, right, bottom, radius, radius);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(slot_brush);
-        DeleteObject(slot_pen);
+        paint_aa_rounded_slot(
+            hdc,
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            radius as f32 * 0.5,
+            rgb(13, 17, 26),
+            border_color,
+            sp(2).max(2) as f32,
+        );
 
         let mid_y = (top + bottom) / 2;
         let caret_color = if view.is_error_status {
@@ -1775,15 +1816,19 @@ unsafe fn draw_input_zone(hdc: HDC, w: i32, _h: i32, scale: f32, view: &OverlayV
             let pill_h = sp(26);
             let px = (w - pill_w) / 2;
             let py = status_top;
-            let b_brush = CreateSolidBrush(rgb(42, 31, 12));
-            let b_pen = CreatePen(PS_SOLID, 1, rgb(180, 128, 32));
-            let ob = SelectObject(hdc, b_brush);
-            let op = SelectObject(hdc, b_pen);
-            RoundRect(hdc, px, py, px + pill_w, py + pill_h, pill_h, pill_h);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(b_brush);
-            DeleteObject(b_pen);
+            paint_aa_rounded_slot(
+                hdc,
+                RECT {
+                    left: px,
+                    top: py,
+                    right: px + pill_w,
+                    bottom: py + pill_h,
+                },
+                pill_h as f32 * 0.5,
+                rgb(42, 31, 12),
+                rgb(180, 128, 32),
+                1.0,
+            );
 
             let c_font = create_ui_font(sp(13).max(10), FW_SEMIBOLD as i32);
             let old_f = SelectObject(hdc, c_font);

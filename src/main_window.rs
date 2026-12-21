@@ -10,15 +10,13 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
-    FillRect, GetStockObject, HBITMAP, HDC, HFONT, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC,
+    HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -35,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
+use crate::aa_draw::AaSurface;
 use crate::config::{AppTheme, LockBackground};
 use crate::keyboard_filter::KeyboardFilterStatus;
 use crate::messages::{
@@ -828,24 +827,14 @@ fn paint_main_window(hwnd: HWND) {
             return;
         }
 
-        let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-        if !mem_dc.is_null() && !mem_bmp.is_null() {
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
+        if let Some(mut surface) = AaSurface::new(hdc, w, h) {
             MAIN_STATE.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    ensure_thumbs_cached(st, mem_dc, &layout);
-                    draw_main_surface(mem_dc, w, h, &layout, st);
+                    ensure_thumbs_cached(st, surface.hdc(), &layout);
+                    draw_main_surface(&mut surface, w, h, &layout, st);
                 }
             });
-            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-        }
-        if !mem_bmp.is_null() {
-            DeleteObject(mem_bmp);
-        }
-        if !mem_dc.is_null() {
-            DeleteDC(mem_dc);
+            surface.blit_to(hdc, 0, 0);
         }
 
         EndPaint(hwnd, &ps);
@@ -912,7 +901,13 @@ impl DrawFonts {
     }
 }
 
-unsafe fn draw_main_surface(hdc: HDC, w: i32, h: i32, layout: &MainLayout, st: &MainWndState) {
+unsafe fn draw_main_surface(
+    surface: &mut AaSurface,
+    w: i32,
+    h: i32,
+    layout: &MainLayout,
+    st: &MainWndState,
+) {
     let sp = |v: i32| ((v as f32) * layout.scale).round() as i32;
     let effective_theme =
         resolve_effective_theme(st.snapshot.app_theme, st.snapshot.follow_system_theme);
@@ -921,18 +916,16 @@ unsafe fn draw_main_surface(hdc: HDC, w: i32, h: i32, layout: &MainLayout, st: &
 
     unsafe {
         // 1. 右侧主工作区底色 + 顶部柔和渐变光晕
-        let bg_brush = CreateSolidBrush(pal.win_bg);
-        let right_bg = RECT {
-            left: layout.sidebar_right,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        FillRect(hdc, &right_bg, bg_brush);
-        DeleteObject(bg_brush);
-
-        draw_vertical_gradient(
-            hdc,
+        surface.fill_rect(
+            RECT {
+                left: layout.sidebar_right,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            pal.win_bg,
+        );
+        surface.fill_vertical_gradient(
             RECT {
                 left: layout.sidebar_right,
                 top: 0,
@@ -944,37 +937,33 @@ unsafe fn draw_main_surface(hdc: HDC, w: i32, h: i32, layout: &MainLayout, st: &
         );
 
         // 2. 左侧导航侧边栏底色与分割线
-        let sb_brush = CreateSolidBrush(pal.sidebar_bg);
-        let sb_rc = RECT {
-            left: 0,
-            top: 0,
-            right: layout.sidebar_right,
-            bottom: h,
-        };
-        FillRect(hdc, &sb_rc, sb_brush);
-        DeleteObject(sb_brush);
+        surface.fill_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: layout.sidebar_right,
+                bottom: h,
+            },
+            pal.sidebar_bg,
+        );
+        surface.draw_vline(layout.sidebar_right, 0, h, pal.divider);
 
-        let div_pen = CreatePen(PS_SOLID, 1, pal.divider);
-        let old_p = SelectObject(hdc, div_pen);
-        MoveToEx(hdc, layout.sidebar_right, 0, null_mut());
-        LineTo(hdc, layout.sidebar_right, h);
-        SelectObject(hdc, old_p);
-        DeleteObject(div_pen);
-
+        let hdc = surface.hdc();
         SetBkMode(hdc, TRANSPARENT as i32);
         let old_font = SelectObject(hdc, fonts.brand);
 
-        draw_sidebar(hdc, layout, st, &pal, &fonts);
+        draw_sidebar(surface, layout, st, &pal, &fonts);
 
         match st.active_tab {
-            SidebarTab::Overview => draw_overview_tab(hdc, layout, st, &pal, &fonts),
+            SidebarTab::Overview => draw_overview_tab(surface, layout, st, &pal, &fonts),
             SidebarTab::Appearance => {
-                draw_appearance_tab(hdc, layout, st, effective_theme, &pal, &fonts)
+                draw_appearance_tab(surface, layout, st, effective_theme, &pal, &fonts)
             }
-            SidebarTab::Settings => draw_settings_tab(hdc, layout, st, &pal, &fonts),
+            SidebarTab::Settings => draw_settings_tab(surface, layout, st, &pal, &fonts),
         }
 
         // 右侧统一底部说明（与左侧退出按钮基线对齐）
+        let hdc = surface.hdc();
         SelectObject(hdc, fonts.sub);
         SetTextColor(hdc, pal.muted);
         let mut foot = layout.footer_rect;
@@ -993,16 +982,17 @@ unsafe fn draw_main_surface(hdc: HDC, w: i32, h: i32, layout: &MainLayout, st: &
 }
 
 unsafe fn draw_sidebar(
-    hdc: HDC,
+    surface: &mut AaSurface,
     layout: &MainLayout,
     st: &MainWndState,
     pal: &ThemePalette,
     fonts: &DrawFonts,
 ) {
     let sp = |v: i32| ((v as f32) * layout.scale).round() as i32;
+    let hdc = surface.hdc();
     unsafe {
         // 品牌 Logo 与名称
-        let icon_sz = sp(36);
+        let icon_sz = sp(32).max(24);
         let icon = load_app_icon(icon_sz, icon_sz);
         if !icon.is_null() {
             let _ = DrawIconEx(
@@ -1020,28 +1010,28 @@ unsafe fn draw_sidebar(
 
         SelectObject(hdc, fonts.brand);
         SetTextColor(hdc, pal.text);
-        let mut title_rc = RECT {
-            left: sp(62),
-            top: sp(19),
+        let mut brand_rc = RECT {
+            left: sp(58),
+            top: sp(18),
             right: layout.sidebar_right - sp(10),
-            bottom: sp(40),
+            bottom: sp(39),
         };
-        let title_w = to_wide("VeilLock");
+        let brand_w = to_wide("VeilLock");
         DrawTextW(
             hdc,
-            title_w.as_ptr(),
+            brand_w.as_ptr(),
             -1,
-            &mut title_rc,
+            &mut brand_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
         SelectObject(hdc, fonts.badge);
-        SetTextColor(hdc, pal.subtext);
+        SetTextColor(hdc, pal.muted);
         let mut sub_rc = RECT {
-            left: sp(62),
-            top: sp(40),
+            left: sp(58),
+            top: sp(39),
             right: layout.sidebar_right - sp(10),
-            bottom: sp(57),
+            bottom: sp(56),
         };
         let sub_w = to_wide("多屏隐私锁屏");
         DrawTextW(
@@ -1060,31 +1050,28 @@ unsafe fn draw_sidebar(
             let pressed = st.pressed == Some(HitTarget::Nav(*tab));
 
             if active {
-                draw_rounded_rect(
-                    hdc,
-                    rc.left,
-                    rc.top,
-                    rc.right,
-                    rc.bottom,
-                    sp(10) * 2,
+                surface.fill_rounded_rect(
+                    rc,
+                    sp(10) as f32,
                     pal.accent_soft_bg,
                     pal.accent_soft_bg,
-                    1,
+                    0.0,
                 );
                 // 左侧精致强调指示条
                 let bar_w = sp(3).max(3);
                 let bar_h = sp(18);
                 let bar_y = (rc.top + rc.bottom - bar_h) / 2;
-                draw_rounded_rect(
-                    hdc,
-                    rc.left + sp(4),
-                    bar_y,
-                    rc.left + sp(4) + bar_w,
-                    bar_y + bar_h,
-                    bar_w,
+                surface.fill_rounded_rect(
+                    RECT {
+                        left: rc.left + sp(4),
+                        top: bar_y,
+                        right: rc.left + sp(4) + bar_w,
+                        bottom: bar_y + bar_h,
+                    },
+                    bar_w as f32 * 0.5,
                     pal.accent_border,
                     pal.accent_border,
-                    1,
+                    0.0,
                 );
             } else if pressed || hovered {
                 let bg = if pressed {
@@ -1092,26 +1079,17 @@ unsafe fn draw_sidebar(
                 } else {
                     pal.surface_hover
                 };
-                draw_rounded_rect(
-                    hdc,
-                    rc.left,
-                    rc.top,
-                    rc.right,
-                    rc.bottom,
-                    sp(10) * 2,
-                    bg,
-                    bg,
-                    1,
-                );
+                surface.fill_rounded_rect(rc, sp(10) as f32, bg, bg, 0.0);
             }
 
             let dot_col = if active { pal.accent_border } else { pal.muted };
-            draw_circle(
-                hdc,
-                rc.left + sp(18),
-                (rc.top + rc.bottom) / 2,
-                sp(3).max(3),
+            surface.fill_circle(
+                (rc.left + sp(18)) as f32,
+                (rc.top + rc.bottom) as f32 * 0.5,
+                sp(3).max(3) as f32,
                 dot_col,
+                dot_col,
+                0.0,
             );
 
             SelectObject(hdc, fonts.row_title);
@@ -1170,23 +1148,20 @@ unsafe fn draw_sidebar(
             )
         };
         let prc = layout.status_pill;
-        draw_rounded_rect(
-            hdc,
-            prc.left,
-            prc.top,
-            prc.right,
-            prc.bottom,
-            prc.bottom - prc.top,
+        surface.fill_rounded_rect(
+            prc,
+            (prc.bottom - prc.top) as f32 * 0.5,
             pb_col,
             pp_col,
-            1,
+            1.0,
         );
-        draw_circle(
-            hdc,
-            prc.left + sp(34),
-            (prc.top + prc.bottom) / 2,
-            sp(4).max(3),
+        surface.fill_circle(
+            (prc.left + sp(34)) as f32,
+            (prc.top + prc.bottom) as f32 * 0.5,
+            sp(4).max(3) as f32,
             dot_col,
+            dot_col,
+            0.0,
         );
         SelectObject(hdc, fonts.badge);
         SetTextColor(hdc, pt_col);
@@ -1215,17 +1190,7 @@ unsafe fn draw_sidebar(
         } else {
             (pal.exit_bg, pal.exit_bd, pal.exit_text)
         };
-        draw_rounded_rect(
-            hdc,
-            layout.exit_btn.left,
-            layout.exit_btn.top,
-            layout.exit_btn.right,
-            layout.exit_btn.bottom,
-            sp(10),
-            eb,
-            ep,
-            1,
-        );
+        surface.fill_rounded_rect(layout.exit_btn, sp(5) as f32, eb, ep, 1.0);
         SelectObject(hdc, fonts.sub);
         SetTextColor(hdc, et);
         let mut ex_rc = layout.exit_btn;
@@ -1241,7 +1206,7 @@ unsafe fn draw_sidebar(
 }
 
 unsafe fn draw_overview_tab(
-    hdc: HDC,
+    surface: &mut AaSurface,
     layout: &MainLayout,
     st: &MainWndState,
     pal: &ThemePalette,
@@ -1251,8 +1216,9 @@ unsafe fn draw_overview_tab(
     let (clock_now, _) = local_clock_strings();
 
     unsafe {
-        draw_hero_section(hdc, layout.hero_card, layout.scale, st, pal, fonts);
+        draw_hero_section(surface, layout.hero_card, layout.scale, st, pal, fonts);
 
+        let hdc = surface.hdc();
         // 锁屏外观分区头
         SelectObject(hdc, fonts.sec);
         SetTextColor(hdc, pal.text);
@@ -1288,9 +1254,9 @@ unsafe fn draw_overview_tab(
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // 2 + 3 对称满铺圆角主题预览卡
+        // 2 + 3 对称满铺抗锯齿圆角主题预览卡
         let thumb_dc = CreateCompatibleDC(hdc);
-        let card_radius = sp(11);
+        let card_radius = sp(11) as f32;
         for (i, bg) in LockBackground::ALL.iter().enumerate() {
             let rc = layout.bg_cards[i];
             let cw = rc.right - rc.left;
@@ -1298,106 +1264,85 @@ unsafe fn draw_overview_tab(
             let selected = st.snapshot.background == *bg;
             let hovered = st.hovered == Some(HitTarget::Background(i));
 
-            let clip_rgn = CreateRoundRectRgn(
-                rc.left,
-                rc.top,
-                rc.right + 1,
-                rc.bottom + 1,
-                card_radius * 2,
-                card_radius * 2,
-            );
-            SelectClipRgn(hdc, clip_rgn);
+            if let Some(mut card) = AaSurface::new(hdc, cw, ch) {
+                let chdc = card.hdc();
+                SetBkMode(chdc, TRANSPARENT as i32);
 
-            if !thumb_dc.is_null()
-                && let Some(thumbs) = st.thumbs.as_ref()
-                && !thumbs.bitmaps[i].is_null()
-            {
-                let old_tb = SelectObject(thumb_dc, thumbs.bitmaps[i]);
-                let _ = BitBlt(hdc, rc.left, rc.top, cw, ch, thumb_dc, 0, 0, SRCCOPY);
-                SelectObject(thumb_dc, old_tb);
+                if !thumb_dc.is_null()
+                    && let Some(thumbs) = st.thumbs.as_ref()
+                    && !thumbs.bitmaps[i].is_null()
+                {
+                    let old_tb = SelectObject(thumb_dc, thumbs.bitmaps[i]);
+                    let _ = BitBlt(chdc, 0, 0, cw, ch, thumb_dc, 0, 0, SRCCOPY);
+                    SelectObject(thumb_dc, old_tb);
+                }
+
+                let strip_h = sp(26);
+                let strip_rc = RECT {
+                    left: 0,
+                    top: ch - strip_h,
+                    right: cw,
+                    bottom: ch,
+                };
+                card.fill_rect(strip_rc, rgb(13, 18, 30));
+
+                let old_cf = SelectObject(chdc, fonts.mini_clock);
+                SetTextColor(chdc, rgb(241, 245, 249));
+                let mut mc_rc = RECT {
+                    left: 0,
+                    top: sp(4),
+                    right: cw,
+                    bottom: ch - strip_h,
+                };
+                let mc_w = to_wide(&clock_now);
+                DrawTextW(
+                    chdc,
+                    mc_w.as_ptr(),
+                    -1,
+                    &mut mc_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+
+                SelectObject(chdc, fonts.sub);
+                SetTextColor(
+                    chdc,
+                    if selected {
+                        rgb(248, 250, 252)
+                    } else {
+                        rgb(180, 194, 214)
+                    },
+                );
+                let mut lbl_rc = strip_rc;
+                let lbl_w = to_wide(bg.display_name());
+                DrawTextW(
+                    chdc,
+                    lbl_w.as_ptr(),
+                    -1,
+                    &mut lbl_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                SelectObject(chdc, old_cf);
+
+                surface.composite_rounded_from(&card, rc, card_radius);
             }
-
-            let strip_h = sp(26);
-            let strip_brush = CreateSolidBrush(rgb(13, 18, 30));
-            let strip_rc = RECT {
-                left: rc.left,
-                top: rc.bottom - strip_h,
-                right: rc.right,
-                bottom: rc.bottom,
-            };
-            FillRect(hdc, &strip_rc, strip_brush);
-            DeleteObject(strip_brush);
-
-            SelectObject(hdc, fonts.mini_clock);
-            SetTextColor(hdc, rgb(241, 245, 249));
-            let mut mc_rc = RECT {
-                left: rc.left,
-                top: rc.top + sp(4),
-                right: rc.right,
-                bottom: rc.bottom - strip_h,
-            };
-            let mc_w = to_wide(&clock_now);
-            DrawTextW(
-                hdc,
-                mc_w.as_ptr(),
-                -1,
-                &mut mc_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            SelectObject(hdc, fonts.sub);
-            SetTextColor(
-                hdc,
-                if selected {
-                    rgb(248, 250, 252)
-                } else {
-                    rgb(180, 194, 214)
-                },
-            );
-            let mut lbl_rc = strip_rc;
-            let lbl_w = to_wide(bg.display_name());
-            DrawTextW(
-                hdc,
-                lbl_w.as_ptr(),
-                -1,
-                &mut lbl_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            SelectClipRgn(hdc, null_mut());
-            DeleteObject(clip_rgn);
 
             let (ar, ag, ab) = bg.accent_rgb();
             let (border_col, border_w) = if selected {
-                (rgb(ar, ag, ab), 2)
+                (rgb(ar, ag, ab), 2.0)
             } else if hovered {
-                (pal.border_hover, 1)
+                (pal.border_hover, 1.0)
             } else {
-                (pal.border, 1)
+                (pal.border, 1.0)
             };
-            draw_rounded_border(hdc, rc, card_radius * 2, border_col, border_w);
+            surface.stroke_rounded_rect(rc, card_radius, border_col, border_w);
 
             if selected {
-                let badge_r = sp(8).max(7);
-                let cx = rc.right - sp(15);
-                let cy = rc.top + sp(15);
-                draw_circle(hdc, cx, cy, badge_r, rgb(ar, ag, ab));
-                SelectObject(hdc, fonts.badge);
-                SetTextColor(hdc, rgb(10, 15, 26));
-                let mut chk_rc = RECT {
-                    left: cx - badge_r,
-                    top: cy - badge_r,
-                    right: cx + badge_r,
-                    bottom: cy + badge_r,
-                };
-                let chk_w = to_wide("✓");
-                DrawTextW(
-                    hdc,
-                    chk_w.as_ptr(),
-                    -1,
-                    &mut chk_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
+                let badge_r = sp(8).max(7) as f32;
+                let cx = (rc.right - sp(15)) as f32;
+                let cy = (rc.top + sp(15)) as f32;
+                let badge_col = rgb(ar, ag, ab);
+                surface.fill_circle(cx, cy, badge_r, badge_col, badge_col, 0.0);
+                surface.draw_checkmark(cx, cy, badge_r * 0.85, rgb(10, 15, 26));
             }
         }
         if !thumb_dc.is_null() {
@@ -1407,7 +1352,7 @@ unsafe fn draw_overview_tab(
 }
 
 unsafe fn draw_appearance_tab(
-    hdc: HDC,
+    surface: &mut AaSurface,
     layout: &MainLayout,
     st: &MainWndState,
     effective_theme: AppTheme,
@@ -1415,6 +1360,7 @@ unsafe fn draw_appearance_tab(
     fonts: &DrawFonts,
 ) {
     let sp = |v: i32| ((v as f32) * layout.scale).round() as i32;
+    let hdc = surface.hdc();
     unsafe {
         // 标题与说明
         SelectObject(hdc, fonts.sec);
@@ -1489,23 +1435,13 @@ unsafe fn draw_appearance_tab(
                 pal.surface
             };
             let (bd, bw) = if selected {
-                (pal.accent_border, 2)
+                (pal.accent_border, 2.0)
             } else if hovered {
-                (pal.border_hover, 1)
+                (pal.border_hover, 1.0)
             } else {
-                (pal.border, 1)
+                (pal.border, 1.0)
             };
-            draw_rounded_rect(
-                hdc,
-                rc.left,
-                rc.top,
-                rc.right,
-                rc.bottom,
-                sp(12) * 2,
-                bg,
-                bd,
-                bw,
-            );
+            surface.fill_rounded_rect(rc, sp(12) as f32, bg, bd, bw);
 
             SelectObject(hdc, fonts.row_title);
             SetTextColor(hdc, pal.text);
@@ -1541,36 +1477,21 @@ unsafe fn draw_appearance_tab(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
 
-            // 右侧双色色板徽标（底色 + 强调色）
+            // 右侧双色抗锯齿色板徽标（底色 + 强调色）
             let (base_col, accent_col) = ThemePalette::swatch_colors(*theme);
-            let cy = (rc.top + rc.bottom) / 2;
-            let r_big = sp(11).max(9);
-            let c1x = rc.right - sp(38);
-            let c2x = rc.right - sp(22);
-            draw_circle_with_border(hdc, c1x, cy, r_big, base_col, pal.border_hover);
-            draw_circle_with_border(hdc, c2x, cy, r_big, accent_col, pal.surface);
+            let cy = (rc.top + rc.bottom) as f32 * 0.5;
+            let r_big = sp(11).max(9) as f32;
+            let c1x = (rc.right - sp(38)) as f32;
+            let c2x = (rc.right - sp(22)) as f32;
+            surface.fill_circle(c1x, cy, r_big, base_col, pal.border_hover, 1.0);
+            surface.fill_circle(c2x, cy, r_big, accent_col, bg, 1.5);
 
             if selected {
-                let badge_r = sp(7).max(6);
-                let bx = rc.right - sp(13);
-                let by = rc.top + sp(13);
-                draw_circle(hdc, bx, by, badge_r, pal.accent_border);
-                SelectObject(hdc, fonts.badge);
-                SetTextColor(hdc, rgb(255, 255, 255));
-                let mut chk_rc = RECT {
-                    left: bx - badge_r,
-                    top: by - badge_r,
-                    right: bx + badge_r,
-                    bottom: by + badge_r,
-                };
-                let chk_w = to_wide("✓");
-                DrawTextW(
-                    hdc,
-                    chk_w.as_ptr(),
-                    -1,
-                    &mut chk_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
+                let badge_r = sp(7).max(6) as f32;
+                let bx = (rc.right - sp(13)) as f32;
+                let by = (rc.top + sp(13)) as f32;
+                surface.fill_circle(bx, by, badge_r, pal.accent_border, pal.accent_border, 0.0);
+                surface.draw_checkmark(bx, by, badge_r * 0.85, rgb(255, 255, 255));
             }
         }
 
@@ -1585,23 +1506,19 @@ unsafe fn draw_appearance_tab(
         } else {
             pal.surface
         };
-        draw_rounded_rect(
-            hdc,
-            f_rc.left,
-            f_rc.top,
-            f_rc.right,
-            f_rc.bottom,
-            sp(12) * 2,
+        surface.fill_rounded_rect(
+            f_rc,
+            sp(12) as f32,
             f_bg,
             if f_hover {
                 pal.border_hover
             } else {
                 pal.border
             },
-            1,
+            1.0,
         );
         draw_action_row_content(
-            hdc,
+            surface,
             f_rc,
             layout.scale,
             pal,
@@ -1615,13 +1532,14 @@ unsafe fn draw_appearance_tab(
 }
 
 unsafe fn draw_settings_tab(
-    hdc: HDC,
+    surface: &mut AaSurface,
     layout: &MainLayout,
     st: &MainWndState,
     pal: &ThemePalette,
     fonts: &DrawFonts,
 ) {
     let sp = |v: i32| ((v as f32) * layout.scale).round() as i32;
+    let hdc = surface.hdc();
     unsafe {
         SelectObject(hdc, fonts.sec);
         SetTextColor(hdc, pal.text);
@@ -1685,134 +1603,105 @@ unsafe fn draw_settings_tab(
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let panel_r = sp(13);
-        draw_rounded_rect(
-            hdc,
-            layout.settings_panel.left,
-            layout.settings_panel.top,
-            layout.settings_panel.right,
-            layout.settings_panel.bottom,
-            panel_r * 2,
-            pal.surface,
-            pal.border,
-            1,
-        );
-
-        let panel_clip = CreateRoundRectRgn(
-            layout.settings_panel.left + 1,
-            layout.settings_panel.top + 1,
-            layout.settings_panel.right,
-            layout.settings_panel.bottom,
-            panel_r * 2,
-            panel_r * 2,
-        );
-        SelectClipRgn(hdc, panel_clip);
-
-        draw_panel_row(
-            hdc,
-            layout.row_change_pwd,
-            layout.scale,
-            pal,
-            fonts,
-            "修改解锁密码",
-            "更改用于解除隐私锁屏的密码",
-            st.hovered == Some(HitTarget::ChangePassword),
-            st.pressed == Some(HitTarget::ChangePassword),
-            None,
-        );
-        draw_divider(
-            hdc,
-            layout.row_change_pwd.left + sp(18),
-            layout.row_change_pwd.right - sp(18),
-            layout.row_change_pwd.bottom,
-            pal.divider,
-        );
-
-        draw_panel_row(
-            hdc,
-            layout.row_self_test,
-            layout.scale,
-            pal,
-            fonts,
-            "运行环境自检",
-            "验证防窥遮罩与远程操控兼容性",
-            st.hovered == Some(HitTarget::SelfTest),
-            st.pressed == Some(HitTarget::SelfTest),
-            None,
-        );
-        draw_divider(
-            hdc,
-            layout.row_self_test.left + sp(18),
-            layout.row_self_test.right - sp(18),
-            layout.row_self_test.bottom,
-            pal.divider,
-        );
-
-        draw_panel_row(
-            hdc,
-            layout.row_keep_awake,
-            layout.scale,
-            pal,
-            fonts,
-            "锁屏时保持屏幕唤醒",
-            "避免锁屏期间系统自动休眠，解锁后恢复",
-            st.hovered == Some(HitTarget::ToggleKeepAwake),
-            st.pressed == Some(HitTarget::ToggleKeepAwake),
-            Some(st.snapshot.keep_awake),
-        );
-        draw_divider(
-            hdc,
-            layout.row_keep_awake.left + sp(18),
-            layout.row_keep_awake.right - sp(18),
-            layout.row_keep_awake.bottom,
-            pal.divider,
-        );
-
-        draw_panel_row(
-            hdc,
-            layout.row_autostart,
-            layout.scale,
-            pal,
-            fonts,
-            "开机自动启动",
-            "登录 Windows 后免弹窗静默启动并驻留托盘",
-            st.hovered == Some(HitTarget::ToggleAutostart),
-            st.pressed == Some(HitTarget::ToggleAutostart),
-            Some(st.snapshot.autostart_enabled),
-        );
-        draw_divider(
-            hdc,
-            layout.row_autostart.left + sp(18),
-            layout.row_autostart.right - sp(18),
-            layout.row_autostart.bottom,
-            pal.divider,
-        );
-
-        let update_sub = if st.snapshot.update_busy {
-            "正在连接 GitHub 检查或下载更新，请稍候...".to_string()
-        } else {
-            format!("当前版本 v{APP_VERSION} · 检查 GitHub 最新版并一键升级")
+        let panel_rc = layout.settings_panel;
+        let panel_r = sp(13) as f32;
+        let pw = panel_rc.right - panel_rc.left;
+        let ph = panel_rc.bottom - panel_rc.top;
+        let to_local = |r: RECT| RECT {
+            left: r.left - panel_rc.left,
+            top: r.top - panel_rc.top,
+            right: r.right - panel_rc.left,
+            bottom: r.bottom - panel_rc.top,
         };
-        draw_panel_row(
-            hdc,
-            layout.row_check_update,
-            layout.scale,
-            pal,
-            fonts,
-            "检查软件更新",
-            &update_sub,
-            !st.snapshot.update_busy && st.hovered == Some(HitTarget::CheckUpdate),
-            !st.snapshot.update_busy && st.pressed == Some(HitTarget::CheckUpdate),
-            None,
-        );
 
-        SelectClipRgn(hdc, null_mut());
-        DeleteObject(panel_clip);
+        if let Some(mut panel) = AaSurface::new(hdc, pw, ph) {
+            SetBkMode(panel.hdc(), TRANSPARENT as i32);
+            panel.fill_rect(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: pw,
+                    bottom: ph,
+                },
+                pal.surface,
+            );
+
+            let update_sub = if st.snapshot.update_busy {
+                "正在连接 GitHub 检查或下载更新，请稍候...".to_string()
+            } else {
+                format!("当前版本 v{APP_VERSION} · 检查 GitHub 最新版并一键升级")
+            };
+            let rows: [(RECT, &str, &str, HitTarget, Option<bool>); 5] = [
+                (
+                    layout.row_change_pwd,
+                    "修改解锁密码",
+                    "更改用于解除隐私锁屏的密码",
+                    HitTarget::ChangePassword,
+                    None,
+                ),
+                (
+                    layout.row_self_test,
+                    "运行环境自检",
+                    "验证防窥遮罩与远程操控兼容性",
+                    HitTarget::SelfTest,
+                    None,
+                ),
+                (
+                    layout.row_keep_awake,
+                    "锁屏时保持屏幕唤醒",
+                    "避免锁屏期间系统自动休眠，解锁后恢复",
+                    HitTarget::ToggleKeepAwake,
+                    Some(st.snapshot.keep_awake),
+                ),
+                (
+                    layout.row_autostart,
+                    "开机自动启动",
+                    "登录 Windows 后免弹窗静默启动并驻留托盘",
+                    HitTarget::ToggleAutostart,
+                    Some(st.snapshot.autostart_enabled),
+                ),
+                (
+                    layout.row_check_update,
+                    "检查软件更新",
+                    &update_sub,
+                    HitTarget::CheckUpdate,
+                    None,
+                ),
+            ];
+            let last = rows.len() - 1;
+            for (idx, (row_rc, title, subtitle, target, toggle)) in rows.iter().enumerate() {
+                let local = to_local(*row_rc);
+                let busy_row = *target == HitTarget::CheckUpdate && st.snapshot.update_busy;
+                draw_panel_row(
+                    &mut panel,
+                    local,
+                    layout.scale,
+                    pal,
+                    fonts,
+                    title,
+                    subtitle,
+                    !busy_row && st.hovered == Some(*target),
+                    !busy_row && st.pressed == Some(*target),
+                    *toggle,
+                );
+                if idx != last {
+                    panel.draw_hline(
+                        local.left + sp(18),
+                        local.right - sp(18),
+                        local.bottom,
+                        pal.divider,
+                    );
+                }
+            }
+
+            surface.composite_rounded_from(&panel, panel_rc, panel_r);
+        }
+        surface.stroke_rounded_rect(panel_rc, panel_r, pal.border, 1.0);
     }
 }
 
 unsafe fn draw_hero_section(
-    hdc: HDC,
+    surface: &mut AaSurface,
     rc: RECT,
     scale: f32,
     st: &MainWndState,
@@ -1820,9 +1709,10 @@ unsafe fn draw_hero_section(
     fonts: &DrawFonts,
 ) {
     let sp = |v: i32| ((v as f32) * scale).round() as i32;
-    let radius = sp(14);
+    let radius = sp(14) as f32;
     let hovered = st.hovered == Some(HitTarget::HeroAction);
     let pressed = st.pressed == Some(HitTarget::HeroAction);
+    let hdc = surface.hdc();
 
     unsafe {
         if st.snapshot.kbd_filter_status.is_ready() {
@@ -1833,7 +1723,7 @@ unsafe fn draw_hero_section(
             } else {
                 (pal.accent_left, pal.accent_right)
             };
-            draw_rounded_horizontal_gradient(hdc, rc, radius, c1, c2, pal.accent_border);
+            surface.fill_rounded_horizontal_gradient(rc, radius, c1, c2, pal.accent_border, 1.0);
 
             SelectObject(hdc, fonts.cta);
             SetTextColor(hdc, rgb(255, 255, 255));
@@ -1866,25 +1756,15 @@ unsafe fn draw_hero_section(
                 let cap_h = sp(30);
                 let cap_x = rc.right - sp(18) - cap_w;
                 let cap_y = (rc.top + rc.bottom - cap_h) / 2;
-                draw_rounded_rect(
-                    hdc,
-                    cap_x,
-                    cap_y,
-                    cap_x + cap_w,
-                    cap_y + cap_h,
-                    sp(10),
-                    pal.keycap_bg,
-                    pal.keycap_bd,
-                    1,
-                );
-                SelectObject(hdc, fonts.badge);
-                SetTextColor(hdc, pal.keycap_text);
                 let mut cap_rc = RECT {
                     left: cap_x,
                     top: cap_y,
                     right: cap_x + cap_w,
                     bottom: cap_y + cap_h,
                 };
+                surface.fill_rounded_rect(cap_rc, sp(5) as f32, pal.keycap_bg, pal.keycap_bd, 1.0);
+                SelectObject(hdc, fonts.badge);
+                SetTextColor(hdc, pal.keycap_text);
                 let cap_w_str = to_wide("Ctrl + Alt + L");
                 DrawTextW(
                     hdc,
@@ -1966,17 +1846,7 @@ unsafe fn draw_hero_section(
                     )
                 };
 
-            draw_rounded_rect(
-                hdc,
-                rc.left,
-                rc.top,
-                rc.right,
-                rc.bottom,
-                radius * 2,
-                card_bg,
-                card_bd,
-                1,
-            );
+            surface.fill_rounded_rect(rc, radius, card_bg, card_bd, 1.0);
 
             let btn_w = sp(106);
             let btn_h = sp(36);
@@ -1993,7 +1863,7 @@ unsafe fn draw_hero_section(
                 left: rc.left + sp(18),
                 top: rc.top + sp(14),
                 right: btn_rc.left - sp(10),
-                bottom: rc.top + sp(37),
+                bottom: rc.top + sp(36),
             };
             let tw = to_wide(title_txt);
             DrawTextW(
@@ -2008,7 +1878,7 @@ unsafe fn draw_hero_section(
             SetTextColor(hdc, pal.subtext);
             let mut dr = RECT {
                 left: rc.left + sp(18),
-                top: rc.top + sp(39),
+                top: rc.top + sp(40),
                 right: btn_rc.left - sp(10),
                 bottom: rc.bottom - sp(12),
             };
@@ -2021,7 +1891,14 @@ unsafe fn draw_hero_section(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
 
-            draw_rounded_horizontal_gradient(hdc, btn_rc, sp(9), btn_c1, btn_c2, btn_bd);
+            surface.fill_rounded_horizontal_gradient(
+                btn_rc,
+                sp(9) as f32,
+                btn_c1,
+                btn_c2,
+                btn_bd,
+                1.0,
+            );
             SelectObject(hdc, fonts.badge);
             SetTextColor(hdc, btn_text);
             let mut btr = btn_rc;
@@ -2039,7 +1916,7 @@ unsafe fn draw_hero_section(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_panel_row(
-    hdc: HDC,
+    surface: &mut AaSurface,
     rc: RECT,
     scale: f32,
     pal: &ThemePalette,
@@ -2057,12 +1934,10 @@ unsafe fn draw_panel_row(
             } else {
                 pal.surface_hover
             };
-            let b = CreateSolidBrush(fill);
-            FillRect(hdc, &rc, b);
-            DeleteObject(b);
+            surface.fill_rect(rc, fill);
         }
         draw_action_row_content(
-            hdc,
+            surface,
             rc,
             scale,
             pal,
@@ -2077,7 +1952,7 @@ unsafe fn draw_panel_row(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_action_row_content(
-    hdc: HDC,
+    surface: &mut AaSurface,
     rc: RECT,
     scale: f32,
     pal: &ThemePalette,
@@ -2089,6 +1964,7 @@ unsafe fn draw_action_row_content(
 ) {
     let sp = |v: i32| ((v as f32) * scale).round() as i32;
     let mid_y = (rc.top + rc.bottom) / 2;
+    let hdc = surface.hdc();
     unsafe {
         SelectObject(hdc, fonts.row_title);
         SetTextColor(hdc, pal.text);
@@ -2134,34 +2010,16 @@ unsafe fn draw_action_row_content(
             } else {
                 (pal.toggle_off_bg, pal.toggle_off_bd)
             };
-            draw_rounded_rect(
-                hdc,
+            surface.draw_toggle(
                 tx,
                 ty,
-                tx + tw_px,
-                ty + th_px,
+                tw_px,
                 th_px,
+                on,
                 track_bg,
                 track_bd,
-                1,
+                pal.toggle_knob,
             );
-
-            let knob_d = th_px - sp(6);
-            let kx = if on {
-                tx + tw_px - knob_d - sp(3)
-            } else {
-                tx + sp(3)
-            };
-            let ky = ty + sp(3);
-            let kb = CreateSolidBrush(pal.toggle_knob);
-            let kp = CreatePen(PS_SOLID, 1, pal.toggle_knob);
-            let ob = SelectObject(hdc, kb);
-            let op = SelectObject(hdc, kp);
-            Ellipse(hdc, kx, ky, kx + knob_d, ky + knob_d);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(kb);
-            DeleteObject(kp);
         } else {
             SelectObject(hdc, fonts.row_title);
             SetTextColor(
@@ -2188,170 +2046,6 @@ unsafe fn draw_action_row_content(
             );
         }
     }
-}
-
-unsafe fn draw_divider(hdc: HDC, x1: i32, x2: i32, y: i32, color: COLORREF) {
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let op = SelectObject(hdc, pen);
-        MoveToEx(hdc, x1, y, null_mut());
-        LineTo(hdc, x2, y);
-        SelectObject(hdc, op);
-        DeleteObject(pen);
-    }
-}
-
-unsafe fn draw_circle(hdc: HDC, cx: i32, cy: i32, r: i32, color: COLORREF) {
-    unsafe {
-        draw_circle_with_border(hdc, cx, cy, r, color, color);
-    }
-}
-
-unsafe fn draw_circle_with_border(
-    hdc: HDC,
-    cx: i32,
-    cy: i32,
-    r: i32,
-    fill: COLORREF,
-    border: COLORREF,
-) {
-    unsafe {
-        let b = CreateSolidBrush(fill);
-        let p = CreatePen(PS_SOLID, 1, border);
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(b);
-        DeleteObject(p);
-    }
-}
-
-unsafe fn draw_vertical_gradient(hdc: HDC, rc: RECT, top_rgb: (u8, u8, u8), bot_rgb: (u8, u8, u8)) {
-    let h = (rc.bottom - rc.top).max(1);
-    let step = 2;
-    let mut y = rc.top;
-    while y < rc.bottom {
-        let t = ((y - rc.top) as f32 / h as f32).clamp(0.0, 1.0);
-        let r = lerp_u8(top_rgb.0, bot_rgb.0, t);
-        let g = lerp_u8(top_rgb.1, bot_rgb.1, t);
-        let b = lerp_u8(top_rgb.2, bot_rgb.2, t);
-        unsafe {
-            let brush = CreateSolidBrush(rgb(r, g, b));
-            let band = RECT {
-                left: rc.left,
-                top: y,
-                right: rc.right,
-                bottom: (y + step).min(rc.bottom),
-            };
-            FillRect(hdc, &band, brush);
-            DeleteObject(brush);
-        }
-        y += step;
-    }
-}
-
-unsafe fn draw_rounded_horizontal_gradient(
-    hdc: HDC,
-    rc: RECT,
-    radius: i32,
-    left_rgb: (u8, u8, u8),
-    right_rgb: (u8, u8, u8),
-    border: COLORREF,
-) {
-    unsafe {
-        let rgn = CreateRoundRectRgn(
-            rc.left,
-            rc.top,
-            rc.right + 1,
-            rc.bottom + 1,
-            radius * 2,
-            radius * 2,
-        );
-        SelectClipRgn(hdc, rgn);
-
-        let w = (rc.right - rc.left).max(1);
-        let step = 2;
-        let mut x = rc.left;
-        while x < rc.right {
-            let t = ((x - rc.left) as f32 / w as f32).clamp(0.0, 1.0);
-            let r = lerp_u8(left_rgb.0, right_rgb.0, t);
-            let g = lerp_u8(left_rgb.1, right_rgb.1, t);
-            let b = lerp_u8(left_rgb.2, right_rgb.2, t);
-            let brush = CreateSolidBrush(rgb(r, g, b));
-            let col = RECT {
-                left: x,
-                top: rc.top,
-                right: (x + step).min(rc.right),
-                bottom: rc.bottom,
-            };
-            FillRect(hdc, &col, brush);
-            DeleteObject(brush);
-            x += step;
-        }
-
-        SelectClipRgn(hdc, null_mut());
-        DeleteObject(rgn);
-        draw_rounded_border(hdc, rc, radius * 2, border, 1);
-    }
-}
-
-unsafe fn draw_rounded_border(
-    hdc: HDC,
-    rc: RECT,
-    ellipse_diameter: i32,
-    border: COLORREF,
-    border_width: i32,
-) {
-    unsafe {
-        let p = CreatePen(PS_SOLID, border_width, border);
-        let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let op = SelectObject(hdc, p);
-        RoundRect(
-            hdc,
-            rc.left,
-            rc.top,
-            rc.right,
-            rc.bottom,
-            ellipse_diameter,
-            ellipse_diameter,
-        );
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(p);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_rounded_rect(
-    hdc: HDC,
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-    radius: i32,
-    fill: COLORREF,
-    border: COLORREF,
-    border_width: i32,
-) {
-    unsafe {
-        let b = CreateSolidBrush(fill);
-        let p = CreatePen(PS_SOLID, border_width, border);
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        RoundRect(hdc, left, top, right, bottom, radius, radius);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(b);
-        DeleteObject(p);
-    }
-}
-
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    ((a as f32) + (b as f32 - a as f32) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8
 }
 
 unsafe fn create_font(height: i32, weight: i32) -> HFONT {

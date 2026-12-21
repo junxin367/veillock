@@ -9,11 +9,11 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     DeleteObject, DrawTextW, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC,
-    HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -31,6 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
+use crate::aa_draw::AaSurface;
 use crate::config::{AppConfig, AppTheme};
 use crate::crypto::{MAX_PASSWORD_LEN, validate_password_format, zeroize_bytes};
 use crate::theme::ThemePalette;
@@ -591,7 +592,7 @@ fn paint_dialog_bg(hwnd: HWND) {
 
             SetBkMode(hdc, TRANSPARENT as i32);
 
-            let radius = (10.0 * st.dpi_scale).round() as i32;
+            let radius_f = 10.0 * st.dpi_scale;
 
             // 顶部规则说明（自动换行，留足高度绝不裁切）
             let old_f = SelectObject(hdc, st.hint_font);
@@ -621,23 +622,33 @@ fn paint_dialog_bg(hwnd: HWND) {
                 } else {
                     pal.input_bd
                 };
-                let b = CreateSolidBrush(pal.input_bg);
-                let p = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, border_col);
-                let ob = SelectObject(hdc, b);
-                let op = SelectObject(hdc, p);
-                RoundRect(
-                    hdc,
-                    field.box_rect.left,
-                    field.box_rect.top,
-                    field.box_rect.right,
-                    field.box_rect.bottom,
-                    radius,
-                    radius,
-                );
-                SelectObject(hdc, ob);
-                SelectObject(hdc, op);
-                DeleteObject(b);
-                DeleteObject(p);
+                let rc = field.box_rect;
+                let bw = (rc.right - rc.left).max(1);
+                let bh = (rc.bottom - rc.top).max(1);
+                if let Some(mut box_surface) = AaSurface::new(hdc, bw, bh) {
+                    box_surface.fill_rect(
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: bw,
+                            bottom: bh,
+                        },
+                        pal.win_bg,
+                    );
+                    box_surface.fill_rounded_rect(
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: bw,
+                            bottom: bh,
+                        },
+                        radius_f,
+                        pal.input_bg,
+                        border_col,
+                        if focused { 2.0 } else { 1.0 },
+                    );
+                    box_surface.blit_to(hdc, rc.left, rc.top);
+                }
             }
 
             SelectObject(hdc, old_f);
@@ -684,20 +695,19 @@ fn draw_modern_button(dis: &DRAWITEMSTRUCT) {
     };
 
     unsafe {
-        let outer = CreateSolidBrush(pal.win_bg);
-        FillRect(hdc, &rc, outer);
-        DeleteObject(outer);
-
-        let b = CreateSolidBrush(fill);
-        let p = CreatePen(PS_SOLID, 1, border);
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        let r = ((rc.bottom - rc.top) / 3).max(8);
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(b);
-        DeleteObject(p);
+        let bw = (rc.right - rc.left).max(1);
+        let bh = (rc.bottom - rc.top).max(1);
+        if let Some(mut btn_surface) = AaSurface::new(hdc, bw, bh) {
+            let local = RECT {
+                left: 0,
+                top: 0,
+                right: bw,
+                bottom: bh,
+            };
+            btn_surface.fill_rect(local, pal.win_bg);
+            btn_surface.fill_rounded_rect(local, bh as f32 * 0.3, fill, border, 1.0);
+            btn_surface.blit_to(hdc, rc.left, rc.top);
+        }
 
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, text_col);

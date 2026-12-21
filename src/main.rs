@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod aa_draw;
 mod autostart;
 mod config;
 mod crypto;
