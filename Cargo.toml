@@ -1,6 +1,6 @@
 [package]
 name = "veillock"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 description = "VeilLock - Windows privacy screen and physical input locker that keeps AI CUA capture and simulated input working."
 repository = "https://github.com/junxin367/veillock"

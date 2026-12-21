@@ -39,6 +39,13 @@ jobs:
       - name: Run unit tests
         run: cargo test -- --nocapture
 
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+
       - name: Build release binary and NSIS installer
         shell: pwsh
         run: .\scripts\build-installer.ps1

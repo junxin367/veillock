@@ -36,7 +36,7 @@
 - **覆盖升级**：直接运行新版安装程序即可，安装程序会自动定位原安装目录、关闭运行中的旧进程、同步更新已开启的开机自启任务路径，并完整保留 `%LOCALAPPDATA%\VeilLock\config.txt` 中的密码与偏好设置。
 - **静默安装 / 升级**：支持标准 NSIS 静默参数：
   ```powershell
-  .\VeilLock-Setup-0.2.0-x64.exe /S
+  .\VeilLock-Setup-0.1.0-x64.exe /S
   ```
 
 ### 方式二：应用内一键检查更新
@@ -108,13 +108,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 仓库已配置两条 GitHub Actions 工作流：
 
 - **持续集成（`.github/workflows/ci.yml`）**：每次推送到 `main` 或发起 Pull Request 时，在 `windows-latest` 自动运行 `cargo fmt`、`cargo clippy`、`cargo test`、`cargo build --release` 及 NSIS 安装包构建，并上传测试产物。
-- **版本自动发布（`.github/workflows/release.yml`）**：推送形如 `v0.2.0` 的语义化版本标签（或在 Actions 页面手动触发 `workflow_dispatch`）时，自动校验标签与 `Cargo.toml` 版本一致、通过全部测试门禁、编译安装包与便携包、生成 `SHA256SUMS.txt` 并创建 GitHub Release。
+- **版本自动发布（`.github/workflows/release.yml`）**：推送形如 `v0.1.0` 的语义化版本标签（或在 Actions 页面手动触发 `workflow_dispatch`）时，自动校验标签与 `Cargo.toml` 版本一致、通过全部测试门禁、编译安装包与便携包、生成 `SHA256SUMS.txt` 并创建 GitHub Release。
 
 发布新版本的标准步骤：
 
 ```powershell
 # 1. 更新 Cargo.toml 与 app.manifest 中的版本号并提交代码
 # 2. 打标签并推送，自动触发 Release 工作流
-git tag v0.2.1
-git push origin v0.2.1
+git tag v0.1.1
+git push origin v0.1.1
 ```
