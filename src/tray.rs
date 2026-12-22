@@ -43,12 +43,16 @@ use crate::messages::{
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
     UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_DISPLAY_CHANGE,
     WM_APP_KBD_FILTER_ENABLE_DONE, WM_APP_LOCK_TICK, WM_APP_PHYS_KEY, WM_APP_PHYS_MOUSE_BLOCKED,
-    WM_APP_REQUEST_LOCK, WM_APP_TRAY_ICON, WM_APP_UI_ACTION, WM_APP_UPDATE_CHECK_DONE,
-    WM_APP_UPDATE_DOWNLOAD_DONE, WM_APP_VERIFY_RESULT,
+    WM_APP_REQUEST_LOCK, WM_APP_SHELL_FLYOUT_CHECK, WM_APP_TRAY_ICON, WM_APP_UI_ACTION,
+    WM_APP_UPDATE_CHECK_DONE, WM_APP_UPDATE_DOWNLOAD_DONE, WM_APP_VERIFY_RESULT,
 };
 use crate::overlay::PrivacyOverlay;
 use crate::password_dialog::prompt_change_password;
 use crate::self_test::run_live_capture_and_clickthrough_self_test;
+use crate::shell_flyout::{
+    FlyoutDismissState, ShellFlyoutGuard, clear_pending_flyout_check,
+    dismiss_open_shell_flyouts_guarded, dismiss_open_shell_flyouts_on_lock_entry,
+};
 use crate::theme::resolve_effective_theme;
 use crate::unlock_state::{KeyProcessOutcome, KeySource, UnlockState};
 use crate::updater::{
@@ -100,6 +104,8 @@ struct AppRuntime {
     overlay: Option<PrivacyOverlay>,
     hook: Option<InputHookGuard>,
     raw_keyboard: Option<RawKeyboardGuard>,
+    flyout_guard: Option<ShellFlyoutGuard>,
+    flyout_dismiss_state: FlyoutDismissState,
     last_hook_reinstall_ms: u64,
     unlock_state: UnlockState,
     verify_seq: usize,
@@ -313,8 +319,9 @@ impl AppRuntime {
             ));
         }
 
-        // 进入锁屏前先隐藏主控窗口，不遮挡 AI CUA 操控底层应用
+        // 进入锁屏前先隐藏主控窗口，并立即收起已打开的开始菜单、日历/通知中心等高权限系统弹层
         self.hide_main_window();
+        dismiss_open_shell_flyouts_on_lock_entry();
 
         let now = Instant::now();
         let (caps, num) = read_toggle_key_states();
@@ -357,6 +364,9 @@ impl AppRuntime {
         };
 
         let raw_keyboard = RawKeyboardGuard::register(self.hwnd).ok();
+        let flyout_guard = ShellFlyoutGuard::install(self.hwnd).ok();
+        // 再次收起释放修饰键或钩子安装瞬间的竞态系统弹层（如 Win+L 后弹出的开始菜单）
+        dismiss_open_shell_flyouts_on_lock_entry();
 
         // 防护就绪后锁屏期间始终激活内核级 Ctrl+Alt+Del / Win+L / Shift+Ctrl+Esc 拦截
         set_system_cad_block_async(true);
@@ -364,6 +374,8 @@ impl AppRuntime {
         self.overlay = Some(overlay);
         self.hook = Some(hook);
         self.raw_keyboard = raw_keyboard;
+        self.flyout_guard = flyout_guard;
+        self.flyout_dismiss_state = FlyoutDismissState::default();
         self.last_hook_reinstall_ms = 0;
         self.locked = true;
         self.verify_in_flight = false;
@@ -378,6 +390,8 @@ impl AppRuntime {
         self.verify_in_flight = false;
         self.verify_seq = self.verify_seq.wrapping_add(1);
         let _ = set_system_cad_block_sync(false);
+        self.flyout_guard = None;
+        self.flyout_dismiss_state = FlyoutDismissState::default();
         self.raw_keyboard = None;
         self.hook = None;
         self.last_hook_reinstall_ms = 0;
@@ -468,6 +482,18 @@ impl AppRuntime {
             self.refresh_overlay(now);
         }
         if let Some(overlay) = self.overlay.as_ref() {
+            overlay.ensure_topmost();
+        }
+    }
+
+    fn handle_shell_flyout_check(&mut self) {
+        clear_pending_flyout_check();
+        if !self.locked {
+            return;
+        }
+        if dismiss_open_shell_flyouts_guarded(&mut self.flyout_dismiss_state)
+            && let Some(overlay) = self.overlay.as_ref()
+        {
             overlay.ensure_topmost();
         }
     }
@@ -592,6 +618,8 @@ pub fn run_tray_app(
         overlay: None,
         hook: None,
         raw_keyboard: None,
+        flyout_guard: None,
+        flyout_dismiss_state: FlyoutDismissState::default(),
         last_hook_reinstall_ms: 0,
         unlock_state: UnlockState::new(),
         verify_seq: 0,
@@ -764,6 +792,14 @@ unsafe extern "system" fn tray_wnd_proc(
             APP.with(|slot| {
                 if let Some(rt) = slot.borrow_mut().as_mut() {
                     rt.handle_display_change();
+                }
+            });
+            0
+        }
+        WM_APP_SHELL_FLYOUT_CHECK => {
+            APP.with(|slot| {
+                if let Some(rt) = slot.borrow_mut().as_mut() {
+                    rt.handle_shell_flyout_check();
                 }
             });
             0
@@ -1671,6 +1707,8 @@ mod tests {
             overlay: None,
             hook: None,
             raw_keyboard: None,
+            flyout_guard: None,
+            flyout_dismiss_state: FlyoutDismissState::default(),
             last_hook_reinstall_ms: 0,
             unlock_state: UnlockState::new(),
             verify_seq: 0,
@@ -1716,10 +1754,12 @@ mod tests {
                 .enter_lock_with_protection_ready(None, true)
         });
         assert!(lock_res.is_ok(), "enter_lock failed: {lock_res:?}");
+        assert!(APP.with(|slot| slot.borrow().as_ref().unwrap().flyout_guard.is_some()));
 
         let taken = APP.with(|slot| slot.borrow_mut().take());
         if let Some(mut rt) = taken {
             rt.exit_lock();
+            assert!(rt.flyout_guard.is_none());
             rt.main_window = None;
         }
         unsafe {

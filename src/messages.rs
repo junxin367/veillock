@@ -24,6 +24,8 @@ pub const WM_APP_KBD_FILTER_ENABLE_DONE: u32 = WM_APP + 9;
 pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 10;
 /// 后台下载更新安装包完成后回执：lParam = Box<Result<DownloadedInstaller, String>> 指针。
 pub const WM_APP_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 11;
+/// 锁屏期间检测到系统弹层（开始菜单、日历/通知中心、搜索、快捷设置、Alt+Tab 等）可能显示时触发合并检查。
+pub const WM_APP_SHELL_FLYOUT_CHECK: u32 = WM_APP + 12;
 
 pub const UI_ACTION_LOCK_NOW: usize = 1;
 pub const UI_ACTION_CHANGE_PASSWORD: usize = 2;

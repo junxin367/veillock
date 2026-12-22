@@ -16,6 +16,7 @@ mod notice_dialog;
 mod overlay;
 mod password_dialog;
 mod self_test;
+mod shell_flyout;
 mod theme;
 mod tray;
 mod unlock_state;

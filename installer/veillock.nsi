@@ -7,7 +7,7 @@
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.1"
+  !define APP_VERSION "0.1.2"
 !endif
 !ifndef APP_VERSION_QUAD
   !define APP_VERSION_QUAD "${APP_VERSION}.0"

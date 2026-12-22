@@ -1,7 +1,7 @@
 //! 多屏隐私防窥遮罩窗口（待机时钟 · 极简息屏 + 5 套可选原生背景）：
 //! - 支持用户在主界面自由选择 5 套背景主题：深海极光幕、静谧星野、暮色山峦、暗影等高线、午夜散景；
 //! - 主副屏独立窗口与 DPI 感知，全部启用 WDA_EXCLUDEFROMCAPTURE + 点击穿透 + 不抢焦点；
-//! - 250ms 定时通过 GW_HWNDPREV 守护全屏置顶，背景静态位图按屏缓存，时钟/输入区双缓冲局部刷新。
+//! - 150ms 定时通过 GW_HWNDPREV 守护全屏置顶并触发系统弹层检查，背景静态位图按屏缓存，时钟/输入区双缓冲局部刷新。
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -37,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::aa_draw::AaSurface;
 use crate::config::LockBackground;
 use crate::messages::{WM_APP_DISPLAY_CHANGE, WM_APP_LOCK_TICK};
+use crate::shell_flyout::request_flyout_check;
 use crate::unlock_state::OverlayViewModel;
 use crate::win_util::{local_clock_strings, to_wide};
 
@@ -44,7 +45,7 @@ const OVERLAY_CLASS_NAME: &str = "VeilLock_OverlayWindowClass";
 const LOCK_TICK_TIMER_ID: usize = 101;
 const LOCK_TICK_INTERVAL_MS: u32 = 500;
 const TOPMOST_GUARD_TIMER_ID: usize = 102;
-const TOPMOST_GUARD_INTERVAL_MS: u32 = 250;
+const TOPMOST_GUARD_INTERVAL_MS: u32 = 150;
 
 static OVERLAY_VIEW: OnceLock<Mutex<OverlayViewModel>> = OnceLock::new();
 static OVERLAY_WINDOWS: OnceLock<Mutex<HashMap<isize, WindowRenderState>>> = OnceLock::new();
@@ -559,10 +560,15 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TIMER => {
             if w_param == TOPMOST_GUARD_TIMER_ID {
                 ensure_all_overlays_topmost();
+                let owner = OVERLAY_OWNER_HWND.load(Ordering::Acquire) as HWND;
+                if !owner.is_null() {
+                    request_flyout_check(owner);
+                }
             } else if w_param == LOCK_TICK_TIMER_ID {
                 ensure_all_overlays_topmost();
                 let owner = OVERLAY_OWNER_HWND.load(Ordering::Acquire) as HWND;
                 if !owner.is_null() {
+                    request_flyout_check(owner);
                     unsafe {
                         let _ = PostMessageW(owner, WM_APP_LOCK_TICK, 0, 0);
                     }
