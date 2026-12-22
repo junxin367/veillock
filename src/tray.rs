@@ -17,11 +17,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, MF_CHECKED, MF_DEFAULT, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WNDCLASSEXW,
+    DispatchMessageW, GetCursorPos, GetMessageW, IsWindowVisible, MF_CHECKED, MF_DEFAULT,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TrackPopupMenu, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WNDCLASSEXW,
 };
 
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
@@ -39,7 +39,7 @@ use crate::keyboard_filter::{
 use crate::main_window::{MainControlWindow, MainWindowSnapshot};
 use crate::messages::{
     UI_ACTION_CHANGE_PASSWORD, UI_ACTION_CHECK_UPDATE, UI_ACTION_EXIT, UI_ACTION_LOCK_NOW,
-    UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
+    UI_ACTION_OPEN_REPO, UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
     UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_DISPLAY_CHANGE,
     WM_APP_KBD_FILTER_ENABLE_DONE, WM_APP_LOCK_TICK, WM_APP_PHYS_KEY, WM_APP_PHYS_MOUSE_BLOCKED,
@@ -52,9 +52,9 @@ use crate::self_test::run_live_capture_and_clickthrough_self_test;
 use crate::theme::resolve_effective_theme;
 use crate::unlock_state::{KeyProcessOutcome, KeySource, UnlockState};
 use crate::updater::{
-    DownloadedInstaller, RELEASES_PAGE_URL, UpdateCheckOutcome, check_latest_release,
-    download_release_installer, launch_installer_for_upgrade, open_release_page,
-    summarize_release_notes,
+    DownloadedInstaller, PROJECT_REPO_URL, RELEASES_PAGE_URL, UpdateCheckOutcome,
+    check_latest_release, download_release_installer, launch_installer_for_upgrade,
+    open_release_page, summarize_release_notes,
 };
 use crate::win_l_takeover::{
     WinLHookGuard, apply_disable_lock_policy, restore_disable_lock_policy,
@@ -619,7 +619,7 @@ pub fn run_tray_app(
     runtime.main_window = Some(main_win);
     runtime.add_tray_icon(None);
     if let Some(err) = win_l_startup_err {
-        show_error_box(
+        tray_error_box(
             hwnd,
             "Win+L 锁屏接管启动失败",
             &format!("{err}\n\n已恢复 Windows 默认 Win+L 锁屏，Ctrl+Alt+L 仍可使用。"),
@@ -698,7 +698,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     .and_then(|rt| rt.enter_lock(trigger_vk).err())
             });
             if let Some((title, err)) = lock_err {
-                show_error_box(hwnd, title, &err);
+                tray_error_box(hwnd, title, &err);
             }
             0
         }
@@ -839,7 +839,7 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
                 None
             });
             if let Some(err) = save_err {
-                show_error_box(hwnd, "保存背景设置失败", &err);
+                tray_error_box(hwnd, "保存背景设置失败", &err);
             }
         }
         UI_ACTION_SELECT_THEME => {
@@ -865,7 +865,7 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
                 None
             });
             if let Some(err) = save_err {
-                show_error_box(hwnd, "保存主题设置失败", &err);
+                tray_error_box(hwnd, "保存主题设置失败", &err);
             }
         }
         UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME => {
@@ -880,7 +880,7 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
                 None
             });
             if let Some(err) = save_err {
-                show_error_box(hwnd, "保存主题设置失败", &err);
+                tray_error_box(hwnd, "保存主题设置失败", &err);
             }
         }
         UI_ACTION_TOGGLE_AUTOSTART => {
@@ -900,12 +900,17 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
                     });
                 }
                 Err(err) => {
-                    show_error_box(hwnd, "开机自动启动设置失败", &err);
+                    tray_error_box(hwnd, "开机自动启动设置失败", &err);
                 }
             }
         }
         UI_ACTION_TOGGLE_WIN_L_TAKEOVER => handle_toggle_win_l_takeover(hwnd),
         UI_ACTION_CHECK_UPDATE => handle_check_update_action(hwnd),
+        UI_ACTION_OPEN_REPO => {
+            if let Err(err) = open_release_page(PROJECT_REPO_URL) {
+                tray_error_box(hwnd, "打开项目地址失败", &err);
+            }
+        }
         UI_ACTION_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -941,7 +946,7 @@ fn handle_toggle_win_l_takeover(hwnd: HWND) {
         None
     });
     if let Some((title, err)) = outcome {
-        show_error_box(hwnd, title, &err);
+        tray_error_box(hwnd, title, &err);
     }
 }
 
@@ -975,7 +980,7 @@ fn handle_cad_block_action(hwnd: HWND) {
                         rt.sync_main_window();
                     }
                 });
-                show_info_box(
+                tray_info_box(
                     hwnd,
                     "系统防护已就绪",
                     "系统按键防护服务已自动启动，现在即可开始使用 VeilLock 隐私锁屏。",
@@ -985,7 +990,7 @@ fn handle_cad_block_action(hwnd: HWND) {
             }
         }
         KeyboardFilterStatus::NotInstalled => {
-            let confirmed = show_confirm_box_with_labels(
+            let confirmed = tray_confirm_box(
                 hwnd,
                 "开启系统按键防护",
                 "首次使用需要开启 Windows 官方按键防护组件，防止锁屏时通过系统快捷键退出。\n\n\
@@ -1046,7 +1051,7 @@ fn handle_kbd_filter_enable_done(hwnd: HWND, l_param: LPARAM) {
         }
     });
     match res {
-        Ok(EnableFeatureOutcome::ReadyNow) => show_info_box(
+        Ok(EnableFeatureOutcome::ReadyNow) => tray_info_box(
             hwnd,
             "系统防护已就绪",
             "系统按键防护已开启并立即生效，无需重启电脑，现在即可使用 VeilLock 隐私锁屏。",
@@ -1054,7 +1059,7 @@ fn handle_kbd_filter_enable_done(hwnd: HWND, l_param: LPARAM) {
         Ok(EnableFeatureOutcome::RestartRequired) => {
             prompt_restart_now(hwnd);
         }
-        Err(err) => show_error_box(
+        Err(err) => tray_error_box(
             hwnd,
             "开启失败",
             &format!(
@@ -1115,7 +1120,7 @@ fn handle_update_check_done(hwnd: HWND, l_param: LPARAM) {
     });
 
     match res {
-        Ok(UpdateCheckOutcome::NoReleaseYet { current_version }) => show_info_box(
+        Ok(UpdateCheckOutcome::NoReleaseYet { current_version }) => tray_info_box(
             hwnd,
             "检查更新",
             &format!(
@@ -1125,7 +1130,7 @@ fn handle_update_check_done(hwnd: HWND, l_param: LPARAM) {
         Ok(UpdateCheckOutcome::UpToDate {
             current_version,
             latest_tag,
-        }) => show_info_box(
+        }) => tray_info_box(
             hwnd,
             "当前已是最新版本",
             &format!("当前安装的 VeilLock v{current_version} 已是最新正式版本（{latest_tag}）。"),
@@ -1136,7 +1141,7 @@ fn handle_update_check_done(hwnd: HWND, l_param: LPARAM) {
         }) => {
             let notes = summarize_release_notes(&release.body);
             if release.installer_url.is_some() {
-                let confirmed = show_confirm_box_with_labels(
+                let confirmed = tray_confirm_box(
                     hwnd,
                     &format!("发现新版本 {}", release.tag_name),
                     &format!(
@@ -1151,7 +1156,7 @@ fn handle_update_check_done(hwnd: HWND, l_param: LPARAM) {
                     start_update_download(hwnd, release);
                 }
             } else {
-                let open_now = show_confirm_box_with_labels(
+                let open_now = tray_confirm_box(
                     hwnd,
                     &format!("发现新版本 {}", release.tag_name),
                     &format!(
@@ -1163,11 +1168,11 @@ fn handle_update_check_done(hwnd: HWND, l_param: LPARAM) {
                     false,
                 );
                 if open_now && let Err(err) = open_release_page(&release.html_url) {
-                    show_error_box(hwnd, "打开发布页失败", &err);
+                    tray_error_box(hwnd, "打开发布页失败", &err);
                 }
             }
         }
-        Err(err) => show_error_box(
+        Err(err) => tray_error_box(
             hwnd,
             "检查更新失败",
             &format!("{err}\n\n你也可以手动访问发布页面查看：\n{RELEASES_PAGE_URL}"),
@@ -1236,7 +1241,7 @@ fn handle_update_download_done(hwnd: HWND, l_param: LPARAM) {
             } else {
                 "安装包已下载就绪。"
             };
-            let proceed = show_confirm_box_with_labels(
+            let proceed = tray_confirm_box(
                 hwnd,
                 &format!("VeilLock {} 已下载完成", downloaded.tag_name),
                 &format!(
@@ -1251,7 +1256,7 @@ fn handle_update_download_done(hwnd: HWND, l_param: LPARAM) {
                     Ok(()) => unsafe {
                         let _ = DestroyWindow(hwnd);
                     },
-                    Err(err) => show_error_box(
+                    Err(err) => tray_error_box(
                         hwnd,
                         "启动升级程序失败",
                         &format!(
@@ -1262,7 +1267,7 @@ fn handle_update_download_done(hwnd: HWND, l_param: LPARAM) {
                 }
             }
         }
-        Err(err) => show_error_box(
+        Err(err) => tray_error_box(
             hwnd,
             "下载更新失败",
             &format!("{err}\n\n你也可以前往发布页面手动下载：\n{RELEASES_PAGE_URL}"),
@@ -1271,7 +1276,7 @@ fn handle_update_download_done(hwnd: HWND, l_param: LPARAM) {
 }
 
 fn prompt_restart_now(hwnd: HWND) {
-    let restart_now = show_confirm_box_with_labels(
+    let restart_now = tray_confirm_box(
         hwnd,
         "系统防护已开启 · 需要重启电脑",
         "系统按键防护已配置完成，需要重启一次电脑才能加载生效。\n\n\
@@ -1282,7 +1287,7 @@ fn prompt_restart_now(hwnd: HWND) {
     );
     if restart_now {
         if let Err(err) = request_system_restart() {
-            show_error_box(
+            tray_error_box(
                 hwnd,
                 "发起重启失败",
                 &format!("{err}\n\n请手动通过 Windows 开始菜单重启电脑即可生效。"),
@@ -1407,20 +1412,11 @@ fn handle_tray_menu_command(hwnd: HWND, cmd: usize) {
             let _ = PostMessageW(hwnd, WM_APP_REQUEST_LOCK, 0, 0);
         },
         MENU_SELF_TEST => {
-            APP.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    rt.dialog_open = true;
-                }
-            });
+            let _guard = DialogOpenGuard::enter();
             match run_live_capture_and_clickthrough_self_test() {
-                Ok(report) => show_info_box(hwnd, "运行环境自检结果", &report.summary_text()),
-                Err(err) => show_error_box(hwnd, "运行环境自检失败", &err),
+                Ok(report) => tray_info_box(hwnd, "运行环境自检结果", &report.summary_text()),
+                Err(err) => tray_error_box(hwnd, "运行环境自检失败", &err),
             }
-            APP.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    rt.dialog_open = false;
-                }
-            });
         }
         MENU_TOGGLE_KEEP_AWAKE => {
             let save_err = APP.with(|slot| {
@@ -1434,7 +1430,7 @@ fn handle_tray_menu_command(hwnd: HWND, cmd: usize) {
                 None
             });
             if let Some(err) = save_err {
-                show_error_box(hwnd, "保存配置失败", &err);
+                tray_error_box(hwnd, "保存配置失败", &err);
             }
         }
         MENU_CHANGE_PASSWORD => {
@@ -1479,7 +1475,7 @@ fn handle_tray_menu_command(hwnd: HWND, cmd: usize) {
                 None
             });
             if let Some((title, err)) = modal_err {
-                show_error_box(hwnd, title, &err);
+                tray_error_box(hwnd, title, &err);
             }
         }
         MENU_CHECK_UPDATE => {
@@ -1487,7 +1483,7 @@ fn handle_tray_menu_command(hwnd: HWND, cmd: usize) {
         }
         MENU_RELAUNCH_ADMIN => {
             if let Err(err) = relaunch_as_admin() {
-                show_error_box(hwnd, "提权重启失败", &err);
+                tray_error_box(hwnd, "提权重启失败", &err);
                 return;
             }
             unsafe {
@@ -1534,6 +1530,85 @@ fn copy_wide_trunc(dst: &mut [u16], text: &str) {
     let count = wide.len().saturating_sub(1).min(max_copy);
     dst[..count].copy_from_slice(&wide[..count]);
     dst[count] = 0;
+}
+
+fn resolve_dialog_owner(main_hwnd: Option<HWND>, tray_hwnd: HWND) -> HWND {
+    if let Some(h) = main_hwnd
+        && !h.is_null()
+        && unsafe { IsWindowVisible(h) } != 0
+    {
+        return h;
+    }
+    tray_hwnd
+}
+
+/// 弹窗必须归属到当前可见主窗口，否则传隐藏托盘窗口会导致弹窗失去模态、掉到主窗口后方并让 `dialog_open` 卡死。
+fn dialog_owner_hwnd(tray_hwnd: HWND) -> HWND {
+    let main_hwnd = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|rt| rt.main_window.as_ref())
+            .map(|win| win.hwnd())
+    });
+    resolve_dialog_owner(main_hwnd, tray_hwnd)
+}
+
+struct DialogOpenGuard {
+    prev: bool,
+}
+
+impl DialogOpenGuard {
+    fn enter() -> Self {
+        let prev = APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().as_mut() {
+                let p = rt.dialog_open;
+                rt.dialog_open = true;
+                p
+            } else {
+                false
+            }
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for DialogOpenGuard {
+    fn drop(&mut self) {
+        APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().as_mut() {
+                rt.dialog_open = self.prev;
+            }
+        });
+    }
+}
+
+fn tray_info_box(tray_hwnd: HWND, title: &str, text: &str) {
+    let _guard = DialogOpenGuard::enter();
+    show_info_box(dialog_owner_hwnd(tray_hwnd), title, text);
+}
+
+fn tray_error_box(tray_hwnd: HWND, title: &str, text: &str) {
+    let _guard = DialogOpenGuard::enter();
+    show_error_box(dialog_owner_hwnd(tray_hwnd), title, text);
+}
+
+fn tray_confirm_box(
+    tray_hwnd: HWND,
+    title: &str,
+    text: &str,
+    primary_label: &str,
+    secondary_label: &str,
+    topmost: bool,
+) -> bool {
+    let _guard = DialogOpenGuard::enter();
+    show_confirm_box_with_labels(
+        dialog_owner_hwnd(tray_hwnd),
+        title,
+        text,
+        primary_label,
+        secondary_label,
+        topmost,
+    )
 }
 
 #[cfg(test)]
@@ -1606,6 +1681,16 @@ mod tests {
             menu_open: false,
         };
         let main_win = MainControlWindow::create(hwnd, rt.main_window_snapshot()).unwrap();
+        main_win.show_and_focus();
+
+        // 隐藏托盘窗口作为 fallback；可见主窗口时优先归属主窗口，防止模态弹窗掉到主窗口后方
+        assert_eq!(resolve_dialog_owner(None, hwnd), hwnd);
+        assert_eq!(
+            resolve_dialog_owner(Some(main_win.hwnd()), hwnd),
+            main_win.hwnd()
+        );
+        main_win.hide();
+        assert_eq!(resolve_dialog_owner(Some(main_win.hwnd()), hwnd), hwnd);
         main_win.show_and_focus();
         rt.main_window = Some(main_win);
 

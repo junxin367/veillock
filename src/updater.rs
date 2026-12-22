@@ -29,6 +29,7 @@ use crate::win_util::to_wide;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/junxin367/veillock/releases/latest";
+pub const PROJECT_REPO_URL: &str = "https://github.com/junxin367/veillock";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/junxin367/veillock/releases";
 
 const MAX_API_BODY_BYTES: usize = 512 * 1024;

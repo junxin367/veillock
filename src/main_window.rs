@@ -38,7 +38,7 @@ use crate::config::{AppTheme, LockBackground};
 use crate::keyboard_filter::KeyboardFilterStatus;
 use crate::messages::{
     UI_ACTION_CHANGE_PASSWORD, UI_ACTION_CHECK_UPDATE, UI_ACTION_EXIT, UI_ACTION_LOCK_NOW,
-    UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
+    UI_ACTION_OPEN_REPO, UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
     UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_UI_ACTION,
 };
@@ -96,6 +96,7 @@ pub struct MainWindowSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitTarget {
     Nav(SidebarTab),
+    OpenRepo,
     ExitApp,
     HeroAction,
     Background(usize),
@@ -214,6 +215,10 @@ impl MainControlWindow {
         Ok(Self { hwnd })
     }
 
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub fn show_and_focus(&self) {
         if !self.hwnd.is_null() {
             unsafe {
@@ -287,6 +292,7 @@ struct MainLayout {
     content_right: i32,
     nav_items: [RECT; 3],
     status_pill: RECT,
+    repo_btn: RECT,
     exit_btn: RECT,
     // Tab 0: Overview
     hero_card: RECT,
@@ -348,12 +354,20 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         bottom: exit_bottom,
     };
 
+    let repo_h = sp(30);
+    let repo_btn = RECT {
+        left: sb_pad,
+        top: exit_btn.top - sp(8) - repo_h,
+        right: sb_pad + sb_inner_w,
+        bottom: exit_btn.top - sp(8),
+    };
+
     let pill_h = sp(28);
     let status_pill = RECT {
         left: sb_pad,
-        top: exit_btn.top - sp(10) - pill_h,
+        top: repo_btn.top - sp(10) - pill_h,
         right: sb_pad + sb_inner_w,
-        bottom: exit_btn.top - sp(10),
+        bottom: repo_btn.top - sp(10),
     };
 
     // 右侧主工作区
@@ -509,6 +523,7 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         content_right,
         nav_items,
         status_pill,
+        repo_btn,
         exit_btn,
         hero_card,
         bg_cards,
@@ -534,6 +549,9 @@ fn hit_test(layout: &MainLayout, active_tab: SidebarTab, x: i32, y: i32) -> Opti
         if pt_in_rect(rc, x, y) {
             return Some(HitTarget::Nav(SidebarTab::ALL[i]));
         }
+    }
+    if pt_in_rect(layout.repo_btn, x, y) {
+        return Some(HitTarget::OpenRepo);
     }
     if pt_in_rect(layout.exit_btn, x, y) {
         return Some(HitTarget::ExitApp);
@@ -790,6 +808,7 @@ unsafe extern "system" fn main_wnd_proc(
                             Some((UI_ACTION_CHECK_UPDATE, 0))
                         }
                     }
+                    HitTarget::OpenRepo => Some((UI_ACTION_OPEN_REPO, 0)),
                     HitTarget::ExitApp => Some((UI_ACTION_EXIT, 0)),
                 };
                 if let Some((action, arg)) = action_pair {
@@ -1193,6 +1212,29 @@ unsafe fn draw_sidebar(
             -1,
             &mut ptxt_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // 底部项目地址入口（位于退出程序上方，任意标签页均可打开仓库主页）
+        let repo_hover = st.hovered == Some(HitTarget::OpenRepo);
+        let repo_press = st.pressed == Some(HitTarget::OpenRepo);
+        let (rb, rp, rt) = if repo_press {
+            (pal.surface_press, pal.accent_border, pal.accent_soft_text)
+        } else if repo_hover {
+            (pal.accent_soft_bg, pal.accent_border, pal.accent_soft_text)
+        } else {
+            (pal.surface, pal.border, pal.subtext)
+        };
+        surface.fill_rounded_rect(layout.repo_btn, sp(5) as f32, rb, rp, 1.0);
+        SelectObject(hdc, fonts.sub);
+        SetTextColor(hdc, rt);
+        let mut rp_rc = layout.repo_btn;
+        let rp_w = to_wide("项目地址 ›");
+        DrawTextW(
+            hdc,
+            rp_w.as_ptr(),
+            -1,
+            &mut rp_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
         // 底部退出程序按钮
@@ -2155,6 +2197,10 @@ mod tests {
         assert_eq!(layout.settings_panel.left, layout.hero_card.left);
         assert_eq!(layout.settings_panel.right, layout.hero_card.right);
         assert!(layout.settings_panel.bottom < layout.footer_rect.top);
+        assert!(layout.status_pill.bottom < layout.repo_btn.top);
+        assert!(layout.repo_btn.bottom < layout.exit_btn.top);
+        assert_eq!(layout.repo_btn.left, layout.exit_btn.left);
+        assert_eq!(layout.repo_btn.right, layout.exit_btn.right);
         assert!(layout.exit_btn.bottom < LOGICAL_H);
 
         // 侧边栏导航与退出按钮在任意标签页均可命中
@@ -2165,6 +2211,11 @@ mod tests {
                 Some(HitTarget::Nav(tab))
             );
         }
+        let (rx, ry) = center(layout.repo_btn);
+        assert_eq!(
+            hit_test(&layout, SidebarTab::Settings, rx, ry),
+            Some(HitTarget::OpenRepo)
+        );
         let (ex, ey) = center(layout.exit_btn);
         assert_eq!(
             hit_test(&layout, SidebarTab::Settings, ex, ey),

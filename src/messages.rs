@@ -37,3 +37,4 @@ pub const UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME: usize = 9;
 pub const UI_ACTION_TOGGLE_AUTOSTART: usize = 10;
 pub const UI_ACTION_CHECK_UPDATE: usize = 11;
 pub const UI_ACTION_TOGGLE_WIN_L_TAKEOVER: usize = 12;
+pub const UI_ACTION_OPEN_REPO: usize = 13;
