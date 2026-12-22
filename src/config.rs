@@ -146,6 +146,8 @@ pub struct AppConfig {
     pub follow_system_theme: bool,
     pub hotkey_modifiers: u32,
     pub hotkey_vk: u32,
+    /// 是否接管 Windows `Win+L` 来启动 VeilLock 隐私锁屏（默认关闭）。
+    pub win_l_takeover_enabled: bool,
 }
 
 impl AppConfig {
@@ -162,6 +164,7 @@ impl AppConfig {
             follow_system_theme: false,
             hotkey_modifiers: DEFAULT_HOTKEY_MODIFIERS,
             hotkey_vk: DEFAULT_HOTKEY_VK,
+            win_l_takeover_enabled: false,
         })
     }
 
@@ -179,7 +182,7 @@ impl AppConfig {
 
     pub fn serialize(&self) -> String {
         format!(
-            "version={}\niterations={}\nsalt_hex={}\nhash_hex={}\nkeep_awake_while_locked={}\nblock_cad_on_lock={}\nlock_background={}\napp_theme={}\nfollow_system_theme={}\nhotkey_modifiers={}\nhotkey_vk={}\n",
+            "version={}\niterations={}\nsalt_hex={}\nhash_hex={}\nkeep_awake_while_locked={}\nblock_cad_on_lock={}\nlock_background={}\napp_theme={}\nfollow_system_theme={}\nhotkey_modifiers={}\nhotkey_vk={}\nwin_l_takeover_enabled={}\n",
             CONFIG_VERSION,
             self.iterations,
             bytes_to_hex(&self.salt),
@@ -203,6 +206,11 @@ impl AppConfig {
             },
             self.hotkey_modifiers,
             self.hotkey_vk,
+            if self.win_l_takeover_enabled {
+                "true"
+            } else {
+                "false"
+            },
         )
     }
 
@@ -218,6 +226,7 @@ impl AppConfig {
         let mut follow_system_theme = false;
         let mut hotkey_modifiers = DEFAULT_HOTKEY_MODIFIERS;
         let mut hotkey_vk = DEFAULT_HOTKEY_VK;
+        let mut win_l_takeover_enabled = false;
 
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -291,6 +300,13 @@ impl AppConfig {
                         .parse::<u32>()
                         .map_err(|_| "hotkey_vk 不是有效整数".to_string())?;
                 }
+                "win_l_takeover_enabled" => {
+                    win_l_takeover_enabled = match value {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => return Err("win_l_takeover_enabled 必须是 true 或 false".to_string()),
+                    };
+                }
                 _ => {
                     // 忽略未来扩展字段，保持前向兼容
                 }
@@ -328,6 +344,7 @@ impl AppConfig {
             follow_system_theme,
             hotkey_modifiers,
             hotkey_vk,
+            win_l_takeover_enabled,
         })
     }
 }
@@ -461,6 +478,31 @@ mod tests {
         let parsed = AppConfig::parse(&legacy_text).unwrap();
         assert_eq!(parsed.app_theme, AppTheme::Dark);
         assert!(!parsed.follow_system_theme);
+    }
+
+    #[test]
+    fn win_l_takeover_roundtrip_and_missing_field_defaults_to_disabled() {
+        let mut cfg = AppConfig::from_new_password("WinL#2026").unwrap();
+        assert!(!cfg.win_l_takeover_enabled);
+        cfg.win_l_takeover_enabled = true;
+        let parsed = AppConfig::parse(&cfg.serialize()).unwrap();
+        assert!(parsed.win_l_takeover_enabled);
+        assert_eq!(parsed, cfg);
+
+        let legacy_text: String = cfg
+            .serialize()
+            .lines()
+            .filter(|l| !l.starts_with("win_l_takeover_enabled="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(
+            !AppConfig::parse(&legacy_text)
+                .unwrap()
+                .win_l_takeover_enabled
+        );
+        assert!(
+            AppConfig::parse(&format!("{legacy_text}win_l_takeover_enabled=invalid\n")).is_err()
+        );
     }
 
     #[test]

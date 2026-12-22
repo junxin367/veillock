@@ -7,13 +7,14 @@
 
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+    MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -30,9 +31,14 @@ use crate::win_util::to_wide;
 
 const PROBE_TARGET_CLASS: &str = "PrivacyCuaLock_SelfTestTarget";
 const PROBE_OVERLAY_CLASS: &str = "PrivacyCuaLock_SelfTestOverlay";
-const TARGET_RGB: (u8, u8, u8) = (0x18, 0xC8, 0x64);
+const PROBE_SIZE_PX: i32 = 4;
+const PROBE_INITIAL_SETTLE: Duration = Duration::from_millis(32);
+const PROBE_MAX_WAIT: Duration = Duration::from_millis(250);
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const OVERLAY_RGB: (u8, u8, u8) = (0x0A, 0x0C, 0x10);
+const FALLBACK_TARGET_RGB: (u8, u8, u8) = (0x18, 0xC8, 0x64);
 
+static ACTIVE_TARGET_COLOR: AtomicU32 = AtomicU32::new(0);
 static PROBE_CLASSES_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
@@ -55,35 +61,36 @@ impl SelfTestReport {
     }
 
     pub fn summary_text(&self) -> String {
-        let status = if self.all_passed() {
-            "自检全部通过：当前 Windows 环境支持隐私遮罩对 AI 截屏隐形与点击穿透。"
-        } else {
-            "自检发现兼容性异常：请查看下方明细。"
-        };
+        if self.all_passed() {
+            return "自检通过：当前 Windows 环境支持隐私遮罩对 AI 截屏隐形与点击穿透。".to_string();
+        }
+        let mut issues = Vec::new();
+        if !self.affinity_supported {
+            issues.push("· WDA_EXCLUDEFROMCAPTURE 截屏排除：失败".to_string());
+        }
+        if !self.capture_sees_underlying {
+            issues.push(format!(
+                "· 截屏穿透验证（应拍到底层窗口颜色）：失败（实测 RGB({},{},{})，预期 RGB({},{},{})）",
+                self.captured_rgb.0,
+                self.captured_rgb.1,
+                self.captured_rgb.2,
+                self.expected_rgb.0,
+                self.expected_rgb.1,
+                self.expected_rgb.2,
+            ));
+        }
+        if !self.click_through_ok {
+            issues.push("· 鼠标点击穿透验证（WindowFromPoint）：失败".to_string());
+        }
+        if !self.no_focus_steal_ok {
+            issues.push("· 遮罩不抢前台焦点：失败".to_string());
+        }
         format!(
-            "{status}\n\n\
-             1. WDA_EXCLUDEFROMCAPTURE 截屏排除：{}\n\
-             2. 截屏穿透验证（应拍到底层窗口颜色）：{}（实测 RGB({},{},{})，预期 RGB({},{},{})）\n\
-             3. 鼠标点击穿透验证（WindowFromPoint）：{}\n\
-             4. 遮罩不抢前台焦点：{}\n\n\
-             说明：{}",
-            yes_no(self.affinity_supported),
-            yes_no(self.capture_sees_underlying),
-            self.captured_rgb.0,
-            self.captured_rgb.1,
-            self.captured_rgb.2,
-            self.expected_rgb.0,
-            self.expected_rgb.1,
-            self.expected_rgb.2,
-            yes_no(self.click_through_ok),
-            yes_no(self.no_focus_steal_ok),
+            "自检未通过，发现以下问题：\n\n{}\n\n说明：{}",
+            issues.join("\n"),
             self.detail,
         )
     }
-}
-
-fn yes_no(ok: bool) -> &'static str {
-    if ok { "通过" } else { "失败" }
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -98,10 +105,33 @@ fn unpack_rgb(c: COLORREF) -> (u8, u8, u8) {
     )
 }
 
+fn color_close_within(actual: (u8, u8, u8), expected: (u8, u8, u8), tolerance: u8) -> bool {
+    actual.0.abs_diff(expected.0) <= tolerance
+        && actual.1.abs_diff(expected.1) <= tolerance
+        && actual.2.abs_diff(expected.2) <= tolerance
+}
+
 fn color_close(actual: (u8, u8, u8), expected: (u8, u8, u8)) -> bool {
-    actual.0.abs_diff(expected.0) <= 12
-        && actual.1.abs_diff(expected.1) <= 12
-        && actual.2.abs_diff(expected.2) <= 12
+    color_close_within(actual, expected, 12)
+}
+
+/// 选取既远离遮罩色又远离原桌面背景色的探测色，优先使用柔和中性色以降低视觉干扰，避免背景同色误判。
+fn choose_probe_target_rgb(
+    background_rgb: (u8, u8, u8),
+    overlay_rgb: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    const CANDIDATES: [(u8, u8, u8); 4] = [
+        (0xE8, 0xEC, 0xF2),
+        (0x4A, 0x6F, 0xA5),
+        (0xB8, 0x9C, 0x72),
+        FALLBACK_TARGET_RGB,
+    ];
+    CANDIDATES
+        .into_iter()
+        .find(|&c| {
+            !color_close_within(c, overlay_rgb, 36) && !color_close_within(c, background_rgb, 36)
+        })
+        .unwrap_or(FALLBACK_TARGET_RGB)
 }
 
 fn ensure_probe_classes() -> Result<(), String> {
@@ -158,12 +188,20 @@ pub fn run_live_capture_and_clickthrough_self_test() -> Result<SelfTestReport, S
     let overlay_cls = to_wide(PROBE_OVERLAY_CLASS);
     let empty = to_wide("");
 
-    let size = 220;
-    let (x, y) = primary_work_center_origin(size);
+    // 探测窗口仅 4×4 物理像素并放在主屏工作区左上角，避免在主界面中央闪现大块色块
+    let size = PROBE_SIZE_PX;
+    let (x, y) = primary_work_corner_origin();
     let center = POINT {
         x: x + size / 2,
         y: y + size / 2,
     };
+
+    let bg_rgb = capture_screen_pixel(center.x, center.y)?;
+    let target_rgb = choose_probe_target_rgb(bg_rgb, OVERLAY_RGB);
+    ACTIVE_TARGET_COLOR.store(
+        rgb(target_rgb.0, target_rgb.1, target_rgb.2),
+        Ordering::Release,
+    );
 
     // 1. 创建底层特征色测试窗口（置顶但不抢焦点，防止被其他普通应用挡住导致误判）
     let target_hwnd = unsafe {
@@ -227,6 +265,7 @@ pub fn run_live_capture_and_clickthrough_self_test() -> Result<SelfTestReport, S
             size,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        let _ = UpdateWindow(target_hwnd);
         ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
         SetWindowPos(
             overlay_hwnd,
@@ -237,22 +276,37 @@ pub fn run_live_capture_and_clickthrough_self_test() -> Result<SelfTestReport, S
             size,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        let _ = UpdateWindow(overlay_hwnd);
     }
 
-    // 泵送消息循环 160ms，等待 DWM 完成合成与重绘
-    pump_messages_for(Duration::from_millis(160));
-
-    let captured_rgb = capture_screen_pixel(center.x, center.y)?;
-    let hit_hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(center) };
-    let fg_hwnd = unsafe { GetForegroundWindow() };
+    // 先等待约 2 帧让 DWM 同时合成底层与遮罩窗口（避免遮罩尚未呈现导致假阳性），再轮询校验并尽快销毁
+    pump_messages_for(PROBE_INITIAL_SETTLE);
+    let deadline = Instant::now() + PROBE_MAX_WAIT;
+    let mut captured_rgb = capture_screen_pixel(center.x, center.y)?;
+    let mut hit_hwnd =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(center) };
+    let mut fg_hwnd = unsafe { GetForegroundWindow() };
+    loop {
+        let capture_ok = color_close(captured_rgb, target_rgb);
+        let click_ok = hit_hwnd == target_hwnd;
+        let focus_ok = fg_hwnd != overlay_hwnd && fg_hwnd != target_hwnd;
+        if (affinity_supported && capture_ok && click_ok && focus_ok) || Instant::now() >= deadline
+        {
+            break;
+        }
+        pump_messages_for(PROBE_POLL_INTERVAL);
+        captured_rgb = capture_screen_pixel(center.x, center.y)?;
+        hit_hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(center) };
+        fg_hwnd = unsafe { GetForegroundWindow() };
+    }
 
     unsafe {
         let _ = DestroyWindow(overlay_hwnd);
         let _ = DestroyWindow(target_hwnd);
     }
-    pump_messages_for(Duration::from_millis(20));
+    pump_messages_for(Duration::from_millis(10));
 
-    let capture_sees_underlying = color_close(captured_rgb, TARGET_RGB);
+    let capture_sees_underlying = color_close(captured_rgb, target_rgb);
     let click_through_ok = hit_hwnd == target_hwnd;
     let no_focus_steal_ok = fg_hwnd != overlay_hwnd && fg_hwnd != target_hwnd;
 
@@ -273,7 +327,7 @@ pub fn run_live_capture_and_clickthrough_self_test() -> Result<SelfTestReport, S
         click_through_ok,
         no_focus_steal_ok,
         captured_rgb,
-        expected_rgb: TARGET_RGB,
+        expected_rgb: target_rgb,
         detail,
     })
 }
@@ -333,7 +387,8 @@ unsafe extern "system" fn probe_target_wnd_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     if msg == WM_PAINT {
-        paint_solid_window(hwnd, rgb(TARGET_RGB.0, TARGET_RGB.1, TARGET_RGB.2));
+        let color = ACTIVE_TARGET_COLOR.load(Ordering::Acquire);
+        paint_solid_window(hwnd, color);
         return 0;
     }
     if msg == WM_MOUSEACTIVATE {
@@ -359,7 +414,7 @@ unsafe extern "system" fn probe_overlay_wnd_proc(
     }
 }
 
-fn primary_work_center_origin(size: i32) -> (i32, i32) {
+fn primary_work_corner_origin() -> (i32, i32) {
     unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -379,12 +434,10 @@ fn primary_work_center_origin(size: i32) -> (i32, i32) {
             dwFlags: 0,
         };
         if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
-            let cx = (info.rcWork.left + info.rcWork.right) / 2;
-            let cy = (info.rcWork.top + info.rcWork.bottom) / 2;
-            return (cx - size / 2, cy - size / 2);
+            return (info.rcWork.left, info.rcWork.top);
         }
     }
-    (140, 140)
+    (0, 0)
 }
 
 fn paint_solid_window(hwnd: HWND, color: COLORREF) {
@@ -393,13 +446,7 @@ fn paint_solid_window(hwnd: HWND, color: COLORREF) {
         let hdc = BeginPaint(hwnd, &mut ps);
         if !hdc.is_null() {
             let brush = CreateSolidBrush(color);
-            let rect = RECT {
-                left: 0,
-                top: 0,
-                right: 400,
-                bottom: 400,
-            };
-            FillRect(hdc, &rect, brush);
+            FillRect(hdc, &ps.rcPaint, brush);
             DeleteObject(brush);
             EndPaint(hwnd, &ps);
         }
@@ -409,6 +456,55 @@ fn paint_solid_window(hwnd: HWND, color: COLORREF) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_text_is_concise_on_pass_and_lists_only_failed_checks() {
+        let passed = SelfTestReport {
+            affinity_supported: true,
+            capture_sees_underlying: true,
+            click_through_ok: true,
+            no_focus_steal_ok: true,
+            captured_rgb: (232, 236, 242),
+            expected_rgb: (232, 236, 242),
+            detail: "ok".to_string(),
+        };
+        let pass_txt = passed.summary_text();
+        assert!(pass_txt.contains("自检通过"));
+        assert!(!pass_txt.contains("RGB("));
+        assert!(!pass_txt.contains("WindowFromPoint"));
+        assert!(!pass_txt.contains("说明："));
+
+        let failed = SelfTestReport {
+            affinity_supported: true,
+            capture_sees_underlying: false,
+            click_through_ok: true,
+            no_focus_steal_ok: false,
+            captured_rgb: (10, 12, 16),
+            expected_rgb: (232, 236, 242),
+            detail: "截屏未透出".to_string(),
+        };
+        let fail_txt = failed.summary_text();
+        assert!(fail_txt.contains("自检未通过"));
+        assert!(fail_txt.contains("截屏穿透验证"));
+        assert!(fail_txt.contains("RGB(10,12,16)"));
+        assert!(fail_txt.contains("遮罩不抢前台焦点"));
+        assert!(!fail_txt.contains("WDA_EXCLUDEFROMCAPTURE"));
+        assert!(!fail_txt.contains("WindowFromPoint"));
+        assert!(fail_txt.contains("说明：截屏未透出"));
+    }
+
+    #[test]
+    fn choose_probe_target_rgb_avoids_background_and_overlay() {
+        let dark_bg = (0x0A, 0x0C, 0x10);
+        let white_bg = (0xF5, 0xF7, 0xFA);
+        assert_eq!(
+            choose_probe_target_rgb(dark_bg, OVERLAY_RGB),
+            (0xE8, 0xEC, 0xF2)
+        );
+        let picked_on_white = choose_probe_target_rgb(white_bg, OVERLAY_RGB);
+        assert!(!color_close_within(picked_on_white, OVERLAY_RGB, 36));
+        assert!(!color_close_within(picked_on_white, white_bg, 36));
+    }
 
     #[test]
     fn live_windows_overlay_capture_exclusion_and_click_through() {

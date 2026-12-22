@@ -20,6 +20,7 @@ mod theme;
 mod tray;
 mod unlock_state;
 mod updater;
+mod win_l_takeover;
 mod win_util;
 
 use std::ptr::{null, null_mut};

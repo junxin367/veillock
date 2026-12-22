@@ -40,7 +40,7 @@ use crate::messages::{
     UI_ACTION_CHANGE_PASSWORD, UI_ACTION_CHECK_UPDATE, UI_ACTION_EXIT, UI_ACTION_LOCK_NOW,
     UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
-    UI_ACTION_TOGGLE_KEEP_AWAKE, WM_APP_UI_ACTION,
+    UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_UI_ACTION,
 };
 use crate::overlay::build_background_thumbnail_bitmap;
 use crate::theme::{ThemePalette, resolve_effective_theme, rgb, set_active_ui_theme};
@@ -89,6 +89,8 @@ pub struct MainWindowSnapshot {
     pub app_theme: AppTheme,
     pub follow_system_theme: bool,
     pub hotkey_registered: bool,
+    pub win_l_takeover_enabled: bool,
+    pub win_l_takeover_active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +105,7 @@ enum HitTarget {
     SelfTest,
     ToggleKeepAwake,
     ToggleAutostart,
+    ToggleWinLTakeover,
     CheckUpdate,
 }
 
@@ -297,6 +300,7 @@ struct MainLayout {
     row_self_test: RECT,
     row_keep_awake: RECT,
     row_autostart: RECT,
+    row_win_l_takeover: RECT,
     row_check_update: RECT,
     footer_rect: RECT,
 }
@@ -445,14 +449,14 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         bottom: th_r2 + th_h + sp(18) + sp(68),
     };
 
-    // Tab 2: 安全设置（5 行圆角设置面板）
+    // Tab 2: 安全设置（6 行圆角设置面板，行高 56 以保留底部与页脚间距）
     let panel_top = sp(82);
-    let row_h = sp(64);
+    let row_h = sp(56);
     let settings_panel = RECT {
         left: content_left,
         top: panel_top,
         right: content_right,
-        bottom: panel_top + row_h * 5,
+        bottom: panel_top + row_h * 6,
     };
     let row_change_pwd = RECT {
         left: content_left,
@@ -478,11 +482,17 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         right: content_right,
         bottom: panel_top + row_h * 4,
     };
-    let row_check_update = RECT {
+    let row_win_l_takeover = RECT {
         left: content_left,
         top: panel_top + row_h * 4,
         right: content_right,
         bottom: panel_top + row_h * 5,
+    };
+    let row_check_update = RECT {
+        left: content_left,
+        top: panel_top + row_h * 5,
+        right: content_right,
+        bottom: panel_top + row_h * 6,
     };
 
     let footer_rect = RECT {
@@ -509,6 +519,7 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         row_self_test,
         row_keep_awake,
         row_autostart,
+        row_win_l_takeover,
         row_check_update,
         footer_rect,
     }
@@ -560,6 +571,9 @@ fn hit_test(layout: &MainLayout, active_tab: SidebarTab, x: i32, y: i32) -> Opti
             }
             if pt_in_rect(layout.row_autostart, x, y) {
                 return Some(HitTarget::ToggleAutostart);
+            }
+            if pt_in_rect(layout.row_win_l_takeover, x, y) {
+                return Some(HitTarget::ToggleWinLTakeover);
             }
             if pt_in_rect(layout.row_check_update, x, y) {
                 return Some(HitTarget::CheckUpdate);
@@ -768,6 +782,7 @@ unsafe extern "system" fn main_wnd_proc(
                     HitTarget::SelfTest => Some((UI_ACTION_SELF_TEST, 0)),
                     HitTarget::ToggleKeepAwake => Some((UI_ACTION_TOGGLE_KEEP_AWAKE, 0)),
                     HitTarget::ToggleAutostart => Some((UI_ACTION_TOGGLE_AUTOSTART, 0)),
+                    HitTarget::ToggleWinLTakeover => Some((UI_ACTION_TOGGLE_WIN_L_TAKEOVER, 0)),
                     HitTarget::CheckUpdate => {
                         if update_busy {
                             None
@@ -1594,7 +1609,7 @@ unsafe fn draw_settings_tab(
             right: layout.content_right,
             bottom: sp(68),
         };
-        let desc_w = to_wide("管理解锁密码、环境兼容性检测与系统启动行为");
+        let desc_w = to_wide("管理解锁密码、环境检测、快捷键与系统启动行为");
         DrawTextW(
             hdc,
             desc_w.as_ptr(),
@@ -1631,7 +1646,16 @@ unsafe fn draw_settings_tab(
             } else {
                 format!("当前版本 v{APP_VERSION} · 检查 GitHub 最新版并一键升级")
             };
-            let rows: [(RECT, &str, &str, HitTarget, Option<bool>); 5] = [
+            let win_l_sub = if !st.snapshot.win_l_takeover_enabled {
+                "开启后按 Win+L 启动本软件锁屏（保留 Ctrl+Alt+L）"
+            } else if st.snapshot.win_l_takeover_active {
+                "已启用 · 按 Win+L 锁屏，退出后恢复系统锁屏"
+            } else if !st.snapshot.kbd_filter_status.is_ready() {
+                "待开启系统按键防护 · 当前 Win+L 仍为系统锁屏"
+            } else {
+                "接管未生效 · 当前 Win+L 仍为系统锁屏，请重试开关"
+            };
+            let rows: [(RECT, &str, &str, HitTarget, Option<bool>); 6] = [
                 (
                     layout.row_change_pwd,
                     "修改解锁密码",
@@ -1659,6 +1683,13 @@ unsafe fn draw_settings_tab(
                     "登录 Windows 后免弹窗静默启动并驻留托盘",
                     HitTarget::ToggleAutostart,
                     Some(st.snapshot.autostart_enabled),
+                ),
+                (
+                    layout.row_win_l_takeover,
+                    "用 Win+L 启动 VeilLock 锁屏",
+                    win_l_sub,
+                    HitTarget::ToggleWinLTakeover,
+                    Some(st.snapshot.win_l_takeover_enabled),
                 ),
                 (
                     layout.row_check_update,
@@ -1727,21 +1758,25 @@ unsafe fn draw_hero_section(
 
             SelectObject(hdc, fonts.cta);
             SetTextColor(hdc, rgb(255, 255, 255));
+            let keycap = match (
+                st.snapshot.win_l_takeover_active,
+                st.snapshot.hotkey_registered,
+            ) {
+                (true, true) => Some(("Win+L / Ctrl+Alt+L", sp(162))),
+                (true, false) => Some(("Win + L", sp(90))),
+                (false, true) => Some(("Ctrl + Alt + L", sp(110))),
+                (false, false) => None,
+            };
             let mut label_rc = RECT {
                 left: rc.left + sp(22),
                 top: rc.top,
-                right: if st.snapshot.hotkey_registered {
-                    rc.right - sp(144)
-                } else {
-                    rc.right - sp(22)
+                right: match keycap {
+                    Some((_, w)) => rc.right - w - sp(34),
+                    None => rc.right - sp(22),
                 },
                 bottom: rc.bottom,
             };
-            let align = if st.snapshot.hotkey_registered {
-                DT_LEFT
-            } else {
-                DT_CENTER
-            };
+            let align = if keycap.is_some() { DT_LEFT } else { DT_CENTER };
             let title_w = to_wide("立即进入隐私锁屏");
             DrawTextW(
                 hdc,
@@ -1751,8 +1786,7 @@ unsafe fn draw_hero_section(
                 align | DT_VCENTER | DT_SINGLELINE,
             );
 
-            if st.snapshot.hotkey_registered {
-                let cap_w = sp(110);
+            if let Some((cap_txt, cap_w)) = keycap {
                 let cap_h = sp(30);
                 let cap_x = rc.right - sp(18) - cap_w;
                 let cap_y = (rc.top + rc.bottom - cap_h) / 2;
@@ -1765,7 +1799,7 @@ unsafe fn draw_hero_section(
                 surface.fill_rounded_rect(cap_rc, sp(5) as f32, pal.keycap_bg, pal.keycap_bd, 1.0);
                 SelectObject(hdc, fonts.badge);
                 SetTextColor(hdc, pal.keycap_text);
-                let cap_w_str = to_wide("Ctrl + Alt + L");
+                let cap_w_str = to_wide(cap_txt);
                 DrawTextW(
                     hdc,
                     cap_w_str.as_ptr(),
@@ -2185,6 +2219,11 @@ mod tests {
         assert_eq!(
             hit_test(&layout, SidebarTab::Settings, ax, ay),
             Some(HitTarget::ToggleAutostart)
+        );
+        let (wx, wy) = center(layout.row_win_l_takeover);
+        assert_eq!(
+            hit_test(&layout, SidebarTab::Settings, wx, wy),
+            Some(HitTarget::ToggleWinLTakeover)
         );
         let (ux, uy) = center(layout.row_check_update);
         assert_eq!(

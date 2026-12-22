@@ -41,10 +41,10 @@ use crate::messages::{
     UI_ACTION_CHANGE_PASSWORD, UI_ACTION_CHECK_UPDATE, UI_ACTION_EXIT, UI_ACTION_LOCK_NOW,
     UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
-    UI_ACTION_TOGGLE_KEEP_AWAKE, WM_APP_DISPLAY_CHANGE, WM_APP_KBD_FILTER_ENABLE_DONE,
-    WM_APP_LOCK_TICK, WM_APP_PHYS_KEY, WM_APP_PHYS_MOUSE_BLOCKED, WM_APP_REQUEST_LOCK,
-    WM_APP_TRAY_ICON, WM_APP_UI_ACTION, WM_APP_UPDATE_CHECK_DONE, WM_APP_UPDATE_DOWNLOAD_DONE,
-    WM_APP_VERIFY_RESULT,
+    UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_DISPLAY_CHANGE,
+    WM_APP_KBD_FILTER_ENABLE_DONE, WM_APP_LOCK_TICK, WM_APP_PHYS_KEY, WM_APP_PHYS_MOUSE_BLOCKED,
+    WM_APP_REQUEST_LOCK, WM_APP_TRAY_ICON, WM_APP_UI_ACTION, WM_APP_UPDATE_CHECK_DONE,
+    WM_APP_UPDATE_DOWNLOAD_DONE, WM_APP_VERIFY_RESULT,
 };
 use crate::overlay::PrivacyOverlay;
 use crate::password_dialog::prompt_change_password;
@@ -55,6 +55,9 @@ use crate::updater::{
     DownloadedInstaller, RELEASES_PAGE_URL, UpdateCheckOutcome, check_latest_release,
     download_release_installer, launch_installer_for_upgrade, open_release_page,
     summarize_release_notes,
+};
+use crate::win_l_takeover::{
+    WinLHookGuard, apply_disable_lock_policy, restore_disable_lock_policy,
 };
 use crate::win_util::{
     is_elevated, is_foreground_window_elevated, load_app_icon, relaunch_as_admin, set_keep_awake,
@@ -89,6 +92,9 @@ struct AppRuntime {
     config: AppConfig,
     autostart_enabled: bool,
     hotkey_registered: bool,
+    win_l_policy_active: bool,
+    win_l_hook: Option<WinLHookGuard>,
+    shutting_down: bool,
     locked: bool,
     main_window: Option<MainControlWindow>,
     overlay: Option<PrivacyOverlay>,
@@ -109,6 +115,10 @@ thread_local! {
 }
 
 impl AppRuntime {
+    fn is_win_l_takeover_active(&self) -> bool {
+        self.win_l_policy_active && (self.win_l_hook.is_some() || self.locked)
+    }
+
     fn main_window_snapshot(&self) -> MainWindowSnapshot {
         MainWindowSnapshot {
             keep_awake: self.config.keep_awake_while_locked,
@@ -120,6 +130,8 @@ impl AppRuntime {
             app_theme: self.config.app_theme,
             follow_system_theme: self.config.follow_system_theme,
             hotkey_registered: self.hotkey_registered,
+            win_l_takeover_enabled: self.config.win_l_takeover_enabled,
+            win_l_takeover_active: self.is_win_l_takeover_active(),
         }
     }
 
@@ -170,10 +182,87 @@ impl AppRuntime {
         }
     }
 
+    /// 根据配置与系统防护就绪状态同步 Win+L 接管（未启用或防护未就绪时必须恢复系统锁屏策略）。
+    fn sync_win_l_takeover(&mut self) -> Result<(), String> {
+        if self.shutting_down {
+            return Ok(());
+        }
+        if !self.config.win_l_takeover_enabled || !query_status().is_ready() {
+            return self.deactivate_win_l_takeover();
+        }
+        if self.locked {
+            if !self.win_l_policy_active {
+                apply_disable_lock_policy()?;
+                self.win_l_policy_active = true;
+                self.sync_main_window();
+            }
+            return Ok(());
+        }
+        if !self.win_l_policy_active {
+            apply_disable_lock_policy()?;
+            self.win_l_policy_active = true;
+        }
+        if self.win_l_hook.is_none() {
+            match WinLHookGuard::install(self.hwnd) {
+                Ok(guard) => {
+                    self.win_l_hook = Some(guard);
+                }
+                Err(err) => {
+                    self.win_l_policy_active = false;
+                    let _ = restore_disable_lock_policy();
+                    self.sync_main_window();
+                    return Err(err);
+                }
+            }
+        }
+        self.update_tray_tip();
+        self.sync_main_window();
+        Ok(())
+    }
+
+    fn pause_win_l_hook(&mut self) {
+        self.win_l_hook = None;
+    }
+
+    fn deactivate_win_l_takeover(&mut self) -> Result<(), String> {
+        self.win_l_hook = None;
+        self.win_l_policy_active = false;
+        let res = restore_disable_lock_policy();
+        self.update_tray_tip();
+        self.sync_main_window();
+        res
+    }
+
+    fn shutdown_cleanup(&mut self) {
+        self.shutting_down = true;
+        self.exit_lock();
+        self.main_window = None;
+        self.unregister_lock_hotkey();
+        let _ = self.deactivate_win_l_takeover();
+        self.remove_tray_icon();
+    }
+
+    fn tray_tooltip_text(&self) -> &'static str {
+        if self.is_win_l_takeover_active() {
+            "VeilLock（双击打开界面 · Win+L / Ctrl+Alt+L 锁定）"
+        } else {
+            "VeilLock（双击打开界面 · Ctrl+Alt+L 锁定）"
+        }
+    }
+
+    fn update_tray_tip(&self) {
+        let mut nid = build_tray_nid(self.hwnd);
+        nid.uFlags = NIF_TIP;
+        copy_wide_trunc(&mut nid.szTip, self.tray_tooltip_text());
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     fn add_tray_icon(&self, balloon: Option<(&str, &str)>) {
         let mut nid = build_tray_nid(self.hwnd);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        copy_wide_trunc(&mut nid.szTip, "VeilLock（双击打开界面 · Ctrl+Alt+L 锁定）");
+        copy_wide_trunc(&mut nid.szTip, self.tray_tooltip_text());
         if let Some((title, info)) = balloon {
             nid.uFlags |= NIF_INFO;
             nid.dwInfoFlags = NIIF_INFO;
@@ -235,6 +324,7 @@ impl AppRuntime {
             .reset_for_lock(caps, num, held_trigger, elevated_warning, now);
 
         self.unregister_lock_hotkey();
+        self.pause_win_l_hook();
 
         if self.config.keep_awake_while_locked {
             set_keep_awake(true);
@@ -248,6 +338,7 @@ impl AppRuntime {
             Err(err) => {
                 set_keep_awake(false);
                 self.register_lock_hotkey();
+                let _ = self.sync_win_l_takeover();
                 return Err(("无法启动隐私锁定", err));
             }
         };
@@ -260,6 +351,7 @@ impl AppRuntime {
                 drop(overlay);
                 set_keep_awake(false);
                 self.register_lock_hotkey();
+                let _ = self.sync_win_l_takeover();
                 return Err(("无法锁定物理键鼠", err));
             }
         };
@@ -293,6 +385,9 @@ impl AppRuntime {
         self.unlock_state.clear_on_unlock();
         set_keep_awake(false);
         self.register_lock_hotkey();
+        if !self.shutting_down {
+            let _ = self.sync_win_l_takeover();
+        }
     }
 
     fn maybe_self_heal_low_level_hook(&mut self) {
@@ -489,6 +584,9 @@ pub fn run_tray_app(
         config,
         autostart_enabled: is_autostart_enabled(),
         hotkey_registered: false,
+        win_l_policy_active: false,
+        win_l_hook: None,
+        shutting_down: false,
         locked: false,
         main_window: None,
         overlay: None,
@@ -512,6 +610,7 @@ pub fn run_tray_app(
     set_system_cad_block_async(false);
 
     runtime.register_lock_hotkey();
+    let win_l_startup_err = runtime.sync_win_l_takeover().err();
     let main_win = MainControlWindow::create(hwnd, runtime.main_window_snapshot())?;
     // 开机静默自启（--minimized）且防护已就绪时直接驻留托盘不弹窗；未就绪或手动启动则打开主界面
     if !(start_minimized && query_status().is_ready()) {
@@ -519,6 +618,13 @@ pub fn run_tray_app(
     }
     runtime.main_window = Some(main_win);
     runtime.add_tray_icon(None);
+    if let Some(err) = win_l_startup_err {
+        show_error_box(
+            hwnd,
+            "Win+L 锁屏接管启动失败",
+            &format!("{err}\n\n已恢复 Windows 默认 Win+L 锁屏，Ctrl+Alt+L 仍可使用。"),
+        );
+    }
 
     APP.with(|slot| {
         *slot.borrow_mut() = Some(runtime);
@@ -534,10 +640,7 @@ pub fn run_tray_app(
 
     let taken = APP.with(|slot| slot.borrow_mut().take());
     if let Some(mut rt) = taken {
-        rt.exit_lock();
-        rt.main_window = None;
-        rt.unregister_lock_hotkey();
-        rt.remove_tray_icon();
+        rt.shutdown_cleanup();
     }
 
     Ok(())
@@ -690,20 +793,14 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_ENDSESSION => {
             let taken = APP.with(|slot| slot.borrow_mut().take());
             if let Some(mut rt) = taken {
-                rt.exit_lock();
-                rt.main_window = None;
-                rt.unregister_lock_hotkey();
-                rt.remove_tray_icon();
+                rt.shutdown_cleanup();
             }
             0
         }
         WM_DESTROY => {
             let taken = APP.with(|slot| slot.borrow_mut().take());
             if let Some(mut rt) = taken {
-                rt.exit_lock();
-                rt.main_window = None;
-                rt.unregister_lock_hotkey();
-                rt.remove_tray_icon();
+                rt.shutdown_cleanup();
             }
             unsafe {
                 PostQuitMessage(0);
@@ -807,11 +904,44 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
                 }
             }
         }
+        UI_ACTION_TOGGLE_WIN_L_TAKEOVER => handle_toggle_win_l_takeover(hwnd),
         UI_ACTION_CHECK_UPDATE => handle_check_update_action(hwnd),
         UI_ACTION_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
         _ => {}
+    }
+}
+
+fn handle_toggle_win_l_takeover(hwnd: HWND) {
+    let outcome = APP.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let rt = guard.as_mut()?;
+        if rt.locked || rt.dialog_open {
+            return None;
+        }
+        let enable = !rt.config.win_l_takeover_enabled;
+        if enable && !query_status().is_ready() {
+            return Some((
+                "请先开启系统按键防护",
+                "系统按键防护尚未就绪，暂无法接管 Win+L。\n\n请先在「锁屏总览」点击「一键开启防护」并完成重启，然后再开启本开关。".to_string(),
+            ));
+        }
+        rt.config.win_l_takeover_enabled = enable;
+        if let Err(err) = rt.sync_win_l_takeover() {
+            rt.config.win_l_takeover_enabled = !enable;
+            let _ = rt.sync_win_l_takeover();
+            return Some(("设置 Win+L 锁屏接管失败", err));
+        }
+        if let Err(err) = save_config(&rt.config_path, &rt.config) {
+            rt.config.win_l_takeover_enabled = !enable;
+            let _ = rt.sync_win_l_takeover();
+            return Some(("保存 Win+L 设置失败", err));
+        }
+        None
+    });
+    if let Some((title, err)) = outcome {
+        show_error_box(hwnd, title, &err);
     }
 }
 
@@ -831,6 +961,7 @@ fn handle_cad_block_action(hwnd: HWND) {
             APP.with(|slot| {
                 if let Some(rt) = slot.borrow_mut().as_mut() {
                     rt.register_lock_hotkey();
+                    let _ = rt.sync_win_l_takeover();
                     rt.sync_main_window();
                 }
             });
@@ -840,6 +971,7 @@ fn handle_cad_block_action(hwnd: HWND) {
                 APP.with(|slot| {
                     if let Some(rt) = slot.borrow_mut().as_mut() {
                         rt.register_lock_hotkey();
+                        let _ = rt.sync_win_l_takeover();
                         rt.sync_main_window();
                     }
                 });
@@ -907,6 +1039,7 @@ fn handle_kbd_filter_enable_done(hwnd: HWND, l_param: LPARAM) {
             rt.kbd_filter_enabling = false;
             if query_status().is_ready() {
                 rt.register_lock_hotkey();
+                let _ = rt.sync_win_l_takeover();
             }
             rt.sync_main_window();
             rt.show_main_window();
@@ -1175,9 +1308,12 @@ fn show_tray_context_menu(hwnd: HWND) {
             return None;
         }
         rt.menu_open = true;
-        Some(rt.config.keep_awake_while_locked)
+        Some((
+            rt.config.keep_awake_while_locked,
+            rt.is_win_l_takeover_active(),
+        ))
     });
-    let Some(keep_awake) = can_open else {
+    let Some((keep_awake, win_l_active)) = can_open else {
         return;
     };
 
@@ -1195,7 +1331,12 @@ fn show_tray_context_menu(hwnd: HWND) {
 
         append_menu_item(menu, MF_STRING | MF_DEFAULT, MENU_OPEN_MAIN, "打开主界面");
         if query_status().is_ready() {
-            append_menu_item(menu, MF_STRING, MENU_LOCK_NOW, "立即隐私锁定 (Ctrl+Alt+L)");
+            let lock_label = if win_l_active {
+                "立即隐私锁定 (Win+L / Ctrl+Alt+L)"
+            } else {
+                "立即隐私锁定 (Ctrl+Alt+L)"
+            };
+            append_menu_item(menu, MF_STRING, MENU_LOCK_NOW, lock_label);
         } else {
             append_menu_item(
                 menu,
@@ -1447,6 +1588,9 @@ mod tests {
             config: cfg,
             autostart_enabled: false,
             hotkey_registered: false,
+            win_l_policy_active: false,
+            win_l_hook: None,
+            shutting_down: false,
             locked: false,
             main_window: None,
             overlay: None,

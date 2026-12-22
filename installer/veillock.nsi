@@ -7,7 +7,7 @@
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0"
+  !define APP_VERSION "0.1.1"
 !endif
 !ifndef APP_VERSION_QUAD
   !define APP_VERSION_QUAD "${APP_VERSION}.0"
@@ -49,6 +49,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) ${APP_PUBLISHER}"
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "Sections.nsh"
 
 Var PreviousVersion
 Var IsUpgradeMode
@@ -151,6 +152,11 @@ Function .onInit
     MessageBox MB_OKCANCEL|MB_ICONINFORMATION "检测到当前已安装 ${APP_NAME} v$PreviousVersion。$\r$\n$\r$\n继续安装将自动关闭旧进程、保留用户密码与全部配置，并覆盖升级至 v${APP_VERSION}。" IDOK +2
     Abort
   ${EndIf}
+
+  ; 覆盖升级：组件页默认沿用已有安装的实际状态，不再每次重置为出厂默认
+  ${If} $PreviousVersion != ""
+    Call ApplyRememberedComponentChoices
+  ${EndIf}
 FunctionEnd
 
 Function .onInstSuccess
@@ -214,6 +220,42 @@ Section /o "开机自动启动（免 UAC 静默驻留托盘）" SecAutostart
   ${EndIf}
 SectionEnd
 
+; 取消勾选即视为用户希望关闭：移除已有的开机自启任务与桌面快捷方式
+Section "-ApplyUnselectedChoices"
+  SetShellVarContext all
+  SectionGetFlags ${SecAutostart} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 == 0
+    nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Query /TN "${AUTOSTART_TASK_NAME}"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      DetailPrint "已取消开机自动启动，正在移除计划任务..."
+      nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /TN "${AUTOSTART_TASK_NAME}" /F'
+      Pop $0
+      Pop $1
+    ${EndIf}
+  ${EndIf}
+  SectionGetFlags ${SecDesktop} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 == 0
+    Delete "$DESKTOP\${APP_NAME}.lnk"
+  ${EndIf}
+SectionEnd
+
+; 覆盖升级时按本机实际状态预设组件勾选：桌面快捷方式存在才勾选，开机自启计划任务存在才勾选
+Function ApplyRememberedComponentChoices
+  ${IfNot} ${FileExists} "$DESKTOP\${APP_NAME}.lnk"
+    !insertmacro UnselectSection ${SecDesktop}
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Query /TN "${AUTOSTART_TASK_NAME}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    !insertmacro SelectSection ${SecAutostart}
+  ${EndIf}
+FunctionEnd
+
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装 VeilLock 主程序、开始菜单入口并注册系统卸载项（升级时自动保留密码与配置）。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "在桌面创建 VeilLock 快捷方式。"
@@ -237,6 +279,35 @@ Section "Uninstall"
   nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /TN "${AUTOSTART_TASK_NAME}" /F'
   Pop $0
   Pop $1
+
+  ; 若卸载前开启了 Win+L 接管且仍持有系统策略标记，按备份还原 DisableLockWorkstation
+  StrCpy $0 "0"
+  ClearErrors
+  ReadRegDWORD $0 HKCU "Software\VeilLock" "WinLPolicyApplied"
+  ${IfNot} ${Errors}
+  ${AndIf} $0 == 1
+    StrCpy $1 "0"
+    ClearErrors
+    ReadRegDWORD $1 HKCU "Software\VeilLock" "WinLPolicyPrevExisted"
+    ${IfNot} ${Errors}
+    ${AndIf} $1 == 1
+      StrCpy $2 "0"
+      ClearErrors
+      ReadRegDWORD $2 HKCU "Software\VeilLock" "WinLPolicyPrevValue"
+      ${IfNot} ${Errors}
+        WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Policies\System" "DisableLockWorkstation" $2
+      ${Else}
+        DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Policies\System" "DisableLockWorkstation"
+      ${EndIf}
+    ${Else}
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Policies\System" "DisableLockWorkstation"
+    ${EndIf}
+    DeleteRegValue HKCU "Software\VeilLock" "WinLPolicyApplied"
+    DeleteRegValue HKCU "Software\VeilLock" "WinLPolicyPrevExisted"
+    DeleteRegValue HKCU "Software\VeilLock" "WinLPolicyPrevValue"
+    DeleteRegKey /ifempty HKCU "Software\VeilLock"
+    System::Call 'user32::SendMessageTimeoutW(p 0xFFFF, i 0x001A, p 0, w "Policy", i 2, i 1000, *p .r3)'
+  ${EndIf}
 
   ; 删除快捷方式与程序文件
   Delete "$DESKTOP\${APP_NAME}.lnk"

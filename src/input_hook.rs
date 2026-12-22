@@ -91,6 +91,13 @@ pub fn is_injected_mouse_flags(flags: u32) -> bool {
     (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
 }
 
+/// 判断低级键盘钩子中的物理按键是否放行给系统处理。
+/// 锁屏期间仅放行 Caps Lock（VK_CAPITAL），让物理指示灯与系统大小写状态照常切换；其余物理按键全部拦截。
+#[inline]
+pub fn should_pass_through_physical_key(vk: u32) -> bool {
+    vk == VK_CAPITAL
+}
+
 /// 判断鼠标消息是否属于值得触发提示的点击/滚轮动作（纯移动不刷屏）。
 #[inline]
 pub fn is_mouse_notice_message(msg: u32) -> bool {
@@ -414,7 +421,11 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
         }
     }
 
-    // 无条件吞掉真实物理键盘输入（含 Alt+Tab / Win+Tab / Win / Ctrl+Shift+Esc 等系统切换快捷键）
+    if should_pass_through_physical_key(info.vkCode) {
+        return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+    }
+
+    // 吞掉其余真实物理键盘输入（含 Alt+Tab / Win+Tab / Win / Ctrl+Shift+Esc 等系统切换快捷键）
     1
 }
 
@@ -464,6 +475,15 @@ mod tests {
         assert!(!is_injected_mouse_flags(0));
         assert!(is_injected_mouse_flags(LLMHF_INJECTED));
         assert!(is_injected_mouse_flags(LLMHF_LOWER_IL_INJECTED));
+    }
+
+    #[test]
+    fn physical_key_pass_through_allows_caps_lock_only() {
+        assert!(should_pass_through_physical_key(VK_CAPITAL));
+        assert!(!should_pass_through_physical_key(b'A' as u32));
+        assert!(!should_pass_through_physical_key(VK_LWIN));
+        assert!(!should_pass_through_physical_key(VK_MENU));
+        assert!(!should_pass_through_physical_key(VK_NUMLOCK));
     }
 
     #[test]
