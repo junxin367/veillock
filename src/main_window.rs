@@ -40,7 +40,8 @@ use crate::messages::{
     UI_ACTION_CHANGE_PASSWORD, UI_ACTION_CHECK_UPDATE, UI_ACTION_EXIT, UI_ACTION_LOCK_NOW,
     UI_ACTION_OPEN_REPO, UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
-    UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_UI_ACTION,
+    UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_VIRTUAL_DISPLAY_MODE,
+    UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_UI_ACTION,
 };
 use crate::overlay::build_background_thumbnail_bitmap;
 use crate::theme::{ThemePalette, resolve_effective_theme, rgb, set_active_ui_theme};
@@ -50,7 +51,7 @@ use crate::win_util::{apply_window_chrome, load_app_icon, local_clock_strings, t
 
 const MAIN_WND_CLASS: &str = "VeilLock_MainWindowClass";
 const LOGICAL_W: i32 = 680;
-const LOGICAL_H: i32 = 496;
+const LOGICAL_H: i32 = 552;
 const SIDEBAR_W: i32 = 186;
 
 static MAIN_WND_CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -91,6 +92,9 @@ pub struct MainWindowSnapshot {
     pub hotkey_registered: bool,
     pub win_l_takeover_enabled: bool,
     pub win_l_takeover_active: bool,
+    pub virtual_display_mode_enabled: bool,
+    pub virtual_display_driver_ready: bool,
+    pub vdd_installing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +111,7 @@ enum HitTarget {
     ToggleKeepAwake,
     ToggleAutostart,
     ToggleWinLTakeover,
+    ToggleVirtualDisplayMode,
     CheckUpdate,
 }
 
@@ -137,6 +142,8 @@ struct MainWndState {
     pressed: Option<HitTarget>,
     tracking_mouse: bool,
     thumbs: Option<CachedThumb>,
+    cached_fonts: Option<(u32, DrawFonts)>,
+    back_surface: Option<(i32, i32, AaSurface)>,
 }
 
 thread_local! {
@@ -209,6 +216,8 @@ impl MainControlWindow {
                 pressed: None,
                 tracking_mouse: false,
                 thumbs: None,
+                cached_fonts: None,
+                back_surface: None,
             });
         });
 
@@ -307,6 +316,7 @@ struct MainLayout {
     row_keep_awake: RECT,
     row_autostart: RECT,
     row_win_l_takeover: RECT,
+    row_virtual_display_mode: RECT,
     row_check_update: RECT,
     footer_rect: RECT,
 }
@@ -463,14 +473,14 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         bottom: th_r2 + th_h + sp(18) + sp(68),
     };
 
-    // Tab 2: 安全设置（6 行圆角设置面板，行高 56 以保留底部与页脚间距）
+    // Tab 2: 安全设置（7 行圆角设置面板，行高 56 以保留底部与页脚间距）
     let panel_top = sp(82);
     let row_h = sp(56);
     let settings_panel = RECT {
         left: content_left,
         top: panel_top,
         right: content_right,
-        bottom: panel_top + row_h * 6,
+        bottom: panel_top + row_h * 7,
     };
     let row_change_pwd = RECT {
         left: content_left,
@@ -502,11 +512,17 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         right: content_right,
         bottom: panel_top + row_h * 5,
     };
-    let row_check_update = RECT {
+    let row_virtual_display_mode = RECT {
         left: content_left,
         top: panel_top + row_h * 5,
         right: content_right,
         bottom: panel_top + row_h * 6,
+    };
+    let row_check_update = RECT {
+        left: content_left,
+        top: panel_top + row_h * 6,
+        right: content_right,
+        bottom: panel_top + row_h * 7,
     };
 
     let footer_rect = RECT {
@@ -535,6 +551,7 @@ fn compute_main_layout(width: i32, height: i32) -> MainLayout {
         row_keep_awake,
         row_autostart,
         row_win_l_takeover,
+        row_virtual_display_mode,
         row_check_update,
         footer_rect,
     }
@@ -593,12 +610,53 @@ fn hit_test(layout: &MainLayout, active_tab: SidebarTab, x: i32, y: i32) -> Opti
             if pt_in_rect(layout.row_win_l_takeover, x, y) {
                 return Some(HitTarget::ToggleWinLTakeover);
             }
+            if pt_in_rect(layout.row_virtual_display_mode, x, y) {
+                return Some(HitTarget::ToggleVirtualDisplayMode);
+            }
             if pt_in_rect(layout.row_check_update, x, y) {
                 return Some(HitTarget::CheckUpdate);
             }
         }
     }
     None
+}
+
+fn rect_for_target(layout: &MainLayout, target: HitTarget) -> RECT {
+    let base = match target {
+        HitTarget::Nav(tab) => {
+            let idx = SidebarTab::ALL.iter().position(|&t| t == tab).unwrap_or(0);
+            layout.nav_items[idx]
+        }
+        HitTarget::OpenRepo => layout.repo_btn,
+        HitTarget::ExitApp => layout.exit_btn,
+        HitTarget::HeroAction => layout.hero_card,
+        HitTarget::Background(i) => layout.bg_cards[i],
+        HitTarget::ThemeCard(i) => layout.theme_cards[i],
+        HitTarget::ToggleFollowSystemTheme => layout.follow_sys_card,
+        HitTarget::ChangePassword => layout.row_change_pwd,
+        HitTarget::SelfTest => layout.row_self_test,
+        HitTarget::ToggleKeepAwake => layout.row_keep_awake,
+        HitTarget::ToggleAutostart => layout.row_autostart,
+        HitTarget::ToggleWinLTakeover => layout.row_win_l_takeover,
+        HitTarget::ToggleVirtualDisplayMode => layout.row_virtual_display_mode,
+        HitTarget::CheckUpdate => layout.row_check_update,
+    };
+    RECT {
+        left: (base.left - 4).max(0),
+        top: (base.top - 4).max(0),
+        right: base.right + 4,
+        bottom: base.bottom + 4,
+    }
+}
+
+fn invalidate_target_rect(hwnd: HWND, layout: &MainLayout, target: Option<HitTarget>) {
+    let Some(t) = target else {
+        return;
+    };
+    let rc = rect_for_target(layout, t);
+    unsafe {
+        let _ = InvalidateRect(hwnd, &rc, 0);
+    }
 }
 
 fn unpack_xy(l_param: LPARAM) -> (i32, i32) {
@@ -668,6 +726,8 @@ unsafe extern "system" fn main_wnd_proc(
                         && !(st.hovered == Some(HitTarget::HeroAction)
                             && st.snapshot.kbd_filter_enabling)
                         && !(st.hovered == Some(HitTarget::CheckUpdate) && st.snapshot.update_busy)
+                        && !(st.hovered == Some(HitTarget::ToggleVirtualDisplayMode)
+                            && st.snapshot.vdd_installing)
                 })
             });
             if (l_param & 0xFFFF) == 1 && is_hovering {
@@ -681,7 +741,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = unpack_xy(l_param);
             let layout = current_layout(hwnd);
-            let need_redraw = MAIN_STATE.with(|slot| {
+            let change = MAIN_STATE.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     if !st.tracking_mouse {
                         st.tracking_mouse = true;
@@ -697,33 +757,36 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     let next = hit_test(&layout, st.active_tab, x, y);
                     if st.hovered != next {
+                        let prev = st.hovered;
                         st.hovered = next;
-                        return true;
+                        return Some((prev, next));
                     }
                 }
-                false
+                None
             });
-            if need_redraw {
-                unsafe {
-                    let _ = InvalidateRect(hwnd, null(), 0);
-                }
+            if let Some((prev, next)) = change {
+                invalidate_target_rect(hwnd, &layout, prev);
+                invalidate_target_rect(hwnd, &layout, next);
             }
             0
         }
         WM_MOUSELEAVE => {
-            let need_redraw = MAIN_STATE.with(|slot| {
+            let dirty = MAIN_STATE.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     st.tracking_mouse = false;
-                    let had = st.hovered.is_some() || st.pressed.is_some();
-                    st.hovered = None;
-                    st.pressed = None;
-                    return had;
+                    let prev_h = st.hovered.take();
+                    let prev_p = st.pressed.take();
+                    if prev_h.is_some() || prev_p.is_some() {
+                        return Some((prev_h, prev_p));
+                    }
                 }
-                false
+                None
             });
-            if need_redraw {
-                unsafe {
-                    let _ = InvalidateRect(hwnd, null(), 0);
+            if let Some((prev_h, prev_p)) = dirty {
+                let layout = current_layout(hwnd);
+                invalidate_target_rect(hwnd, &layout, prev_h);
+                if prev_p != prev_h {
+                    invalidate_target_rect(hwnd, &layout, prev_p);
                 }
             }
             0
@@ -731,36 +794,40 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = unpack_xy(l_param);
             let layout = current_layout(hwnd);
-            let need_redraw = MAIN_STATE.with(|slot| {
+            let change = MAIN_STATE.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     let hit = hit_test(&layout, st.active_tab, x, y);
                     if st.pressed != hit {
+                        let prev = st.pressed;
                         st.pressed = hit;
-                        return true;
+                        return Some((prev, hit));
                     }
                 }
-                false
+                None
             });
-            if need_redraw {
-                unsafe {
-                    let _ = InvalidateRect(hwnd, null(), 0);
-                }
+            if let Some((prev, hit)) = change {
+                invalidate_target_rect(hwnd, &layout, prev);
+                invalidate_target_rect(hwnd, &layout, hit);
             }
             0
         }
         WM_LBUTTONUP => {
             let (x, y) = unpack_xy(l_param);
             let layout = current_layout(hwnd);
+            let mut switched_tab = false;
+            let mut redraw_target = None;
             let trigger = MAIN_STATE.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     let pressed = st.pressed.take();
                     let released = hit_test(&layout, st.active_tab, x, y);
+                    redraw_target = pressed;
                     if let Some(target) = pressed
                         && released == Some(target)
                     {
                         if let HitTarget::Nav(tab) = target {
                             st.active_tab = tab;
                             st.hovered = hit_test(&layout, st.active_tab, x, y);
+                            switched_tab = true;
                             return None;
                         }
                         return Some((
@@ -769,15 +836,20 @@ unsafe extern "system" fn main_wnd_proc(
                             st.snapshot.kbd_filter_status.is_ready(),
                             st.snapshot.kbd_filter_enabling,
                             st.snapshot.update_busy,
+                            st.snapshot.vdd_installing,
                         ));
                     }
                 }
                 None
             });
-            unsafe {
-                let _ = InvalidateRect(hwnd, null(), 0);
+            if switched_tab {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+            } else {
+                invalidate_target_rect(hwnd, &layout, redraw_target);
             }
-            if let Some((owner, target, ready, enabling, update_busy)) = trigger
+            if let Some((owner, target, ready, enabling, update_busy, vdd_installing)) = trigger
                 && !owner.is_null()
             {
                 let action_pair = match target {
@@ -801,6 +873,13 @@ unsafe extern "system" fn main_wnd_proc(
                     HitTarget::ToggleKeepAwake => Some((UI_ACTION_TOGGLE_KEEP_AWAKE, 0)),
                     HitTarget::ToggleAutostart => Some((UI_ACTION_TOGGLE_AUTOSTART, 0)),
                     HitTarget::ToggleWinLTakeover => Some((UI_ACTION_TOGGLE_WIN_L_TAKEOVER, 0)),
+                    HitTarget::ToggleVirtualDisplayMode => {
+                        if vdd_installing {
+                            None
+                        } else {
+                            Some((UI_ACTION_TOGGLE_VIRTUAL_DISPLAY_MODE, 0))
+                        }
+                    }
                     HitTarget::CheckUpdate => {
                         if update_busy {
                             None
@@ -861,15 +940,30 @@ fn paint_main_window(hwnd: HWND) {
             return;
         }
 
-        if let Some(mut surface) = AaSurface::new(hdc, w, h) {
-            MAIN_STATE.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    ensure_thumbs_cached(st, surface.hdc(), &layout);
-                    draw_main_surface(&mut surface, w, h, &layout, st);
+        MAIN_STATE.with(|slot| {
+            if let Some(st) = slot.borrow_mut().as_mut() {
+                let need_new_surface =
+                    !matches!(st.back_surface.as_ref(), Some((bw, bh, _)) if *bw == w && *bh == h);
+                if need_new_surface {
+                    st.back_surface = AaSurface::new(hdc, w, h).map(|s| (w, h, s));
                 }
-            });
-            surface.blit_to(hdc, 0, 0);
-        }
+                let scale_bits = layout.scale.to_bits();
+                let need_new_fonts =
+                    !matches!(st.cached_fonts.as_ref(), Some((bits, _)) if *bits == scale_bits);
+                if need_new_fonts {
+                    st.cached_fonts = Some((scale_bits, DrawFonts::new(layout.scale)));
+                }
+                if let (Some((_, _, mut surface)), Some((_, fonts))) =
+                    (st.back_surface.take(), st.cached_fonts.take())
+                {
+                    ensure_thumbs_cached(st, surface.hdc(), &layout);
+                    draw_main_surface(&mut surface, w, h, &layout, st, &fonts);
+                    surface.blit_to(hdc, 0, 0);
+                    st.back_surface = Some((w, h, surface));
+                    st.cached_fonts = Some((scale_bits, fonts));
+                }
+            }
+        });
 
         EndPaint(hwnd, &ps);
     }
@@ -921,8 +1015,10 @@ impl DrawFonts {
             }
         }
     }
+}
 
-    unsafe fn destroy(self) {
+impl Drop for DrawFonts {
+    fn drop(&mut self) {
         unsafe {
             DeleteObject(self.brand);
             DeleteObject(self.sec);
@@ -941,12 +1037,12 @@ unsafe fn draw_main_surface(
     h: i32,
     layout: &MainLayout,
     st: &MainWndState,
+    fonts: &DrawFonts,
 ) {
     let sp = |v: i32| ((v as f32) * layout.scale).round() as i32;
     let effective_theme =
         resolve_effective_theme(st.snapshot.app_theme, st.snapshot.follow_system_theme);
     let pal = ThemePalette::for_theme(effective_theme);
-    let fonts = unsafe { DrawFonts::new(layout.scale) };
 
     unsafe {
         // 1. 右侧主工作区底色 + 顶部柔和渐变光晕
@@ -986,14 +1082,14 @@ unsafe fn draw_main_surface(
         SetBkMode(hdc, TRANSPARENT as i32);
         let old_font = SelectObject(hdc, fonts.brand);
 
-        draw_sidebar(surface, layout, st, &pal, &fonts);
+        draw_sidebar(surface, layout, st, &pal, fonts);
 
         match st.active_tab {
-            SidebarTab::Overview => draw_overview_tab(surface, layout, st, &pal, &fonts),
+            SidebarTab::Overview => draw_overview_tab(surface, layout, st, &pal, fonts),
             SidebarTab::Appearance => {
-                draw_appearance_tab(surface, layout, st, effective_theme, &pal, &fonts)
+                draw_appearance_tab(surface, layout, st, effective_theme, &pal, fonts)
             }
-            SidebarTab::Settings => draw_settings_tab(surface, layout, st, &pal, &fonts),
+            SidebarTab::Settings => draw_settings_tab(surface, layout, st, &pal, fonts),
         }
 
         // 右侧统一底部说明（与左侧退出按钮基线对齐）
@@ -1011,7 +1107,6 @@ unsafe fn draw_main_surface(
         );
 
         SelectObject(hdc, old_font);
-        fonts.destroy();
     }
 }
 
@@ -1697,7 +1792,20 @@ unsafe fn draw_settings_tab(
             } else {
                 "接管未生效 · 当前 Win+L 仍为系统锁屏，请重试开关"
             };
-            let rows: [(RECT, &str, &str, HitTarget, Option<bool>); 6] = [
+            let vdd_sub = if st.snapshot.vdd_installing {
+                "正在下载并安装 MttVDD 虚拟显示器驱动，请稍候..."
+            } else if st.snapshot.virtual_display_mode_enabled {
+                if st.snapshot.virtual_display_driver_ready {
+                    "已启用 · 虚拟屏给远程（菜单零泄露），物理屏画时钟"
+                } else {
+                    "未检测到驱动 · 点击安装 MttVDD 或关闭本开关"
+                }
+            } else if st.snapshot.virtual_display_driver_ready {
+                "已装 MttVDD · 开启后虚拟屏给远程，物理屏仅画时钟"
+            } else {
+                "需安装开源 MttVDD 驱动 · 彻底隔离远程开始菜单"
+            };
+            let rows: [(RECT, &str, &str, HitTarget, Option<bool>); 7] = [
                 (
                     layout.row_change_pwd,
                     "修改解锁密码",
@@ -1734,6 +1842,13 @@ unsafe fn draw_settings_tab(
                     Some(st.snapshot.win_l_takeover_enabled),
                 ),
                 (
+                    layout.row_virtual_display_mode,
+                    "虚拟屏扩展模式",
+                    vdd_sub,
+                    HitTarget::ToggleVirtualDisplayMode,
+                    Some(st.snapshot.virtual_display_mode_enabled),
+                ),
+                (
                     layout.row_check_update,
                     "检查软件更新",
                     &update_sub,
@@ -1744,7 +1859,9 @@ unsafe fn draw_settings_tab(
             let last = rows.len() - 1;
             for (idx, (row_rc, title, subtitle, target, toggle)) in rows.iter().enumerate() {
                 let local = to_local(*row_rc);
-                let busy_row = *target == HitTarget::CheckUpdate && st.snapshot.update_busy;
+                let busy_row = (*target == HitTarget::CheckUpdate && st.snapshot.update_busy)
+                    || (*target == HitTarget::ToggleVirtualDisplayMode
+                        && st.snapshot.vdd_installing);
                 draw_panel_row(
                     &mut panel,
                     local,
@@ -2275,6 +2392,11 @@ mod tests {
         assert_eq!(
             hit_test(&layout, SidebarTab::Settings, wx, wy),
             Some(HitTarget::ToggleWinLTakeover)
+        );
+        let (vx, vy) = center(layout.row_virtual_display_mode);
+        assert_eq!(
+            hit_test(&layout, SidebarTab::Settings, vx, vy),
+            Some(HitTarget::ToggleVirtualDisplayMode)
         );
         let (ux, uy) = center(layout.row_check_update);
         assert_eq!(

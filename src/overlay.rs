@@ -6,38 +6,44 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     Arc, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT,
     DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
     EnumDisplayMonitors, FW_BOLD, FW_LIGHT, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HALFTONE,
-    HBITMAP, HDC, HFONT, HMONITOR, InvalidateRect, LineTo, MONITORINFO, MoveToEx,
+    HBITMAP, HDC, HFONT, HMONITOR, InvalidateRect, LineTo, MONITORINFOEXW, MoveToEx,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
     SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GetClientRect, GetSystemMetrics,
-    GetWindow, GetWindowThreadProcessId, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, KillTimer,
-    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, PostMessageW, RegisterClassExW,
+    DefWindowProcW, DestroyWindow, GW_HWNDPREV, GetClientRect, GetSystemMetrics, GetWindow,
+    GetWindowRect, GetWindowThreadProcessId, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible,
+    KillTimer, LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, PostMessageW, RegisterClassExW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::aa_draw::AaSurface;
 use crate::config::LockBackground;
 use crate::messages::{WM_APP_DISPLAY_CHANGE, WM_APP_LOCK_TICK};
 use crate::shell_flyout::request_flyout_check;
+use crate::uiaccess::{ZBID_UIACCESS, create_window_in_uiaccess_band};
 use crate::unlock_state::OverlayViewModel;
 use crate::win_util::{local_clock_strings, to_wide};
 
@@ -47,45 +53,186 @@ const LOCK_TICK_INTERVAL_MS: u32 = 500;
 const TOPMOST_GUARD_TIMER_ID: usize = 102;
 const TOPMOST_GUARD_INTERVAL_MS: u32 = 150;
 
-static OVERLAY_VIEW: OnceLock<Mutex<OverlayViewModel>> = OnceLock::new();
-static OVERLAY_WINDOWS: OnceLock<Mutex<HashMap<isize, WindowRenderState>>> = OnceLock::new();
-static OVERLAY_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
-static OVERLAY_CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+const MAX_BACKDROP_CACHE_ENTRIES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MonitorDesc {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub is_primary: bool,
-}
-
-struct CachedBackdrop {
+struct BackdropCacheKey {
     width: i32,
     height: i32,
     dpi_bucket: u32,
     is_primary: bool,
     background: LockBackground,
-    bitmap: isize,
 }
 
-impl Drop for CachedBackdrop {
-    fn drop(&mut self) {
-        if self.bitmap != 0 {
-            unsafe {
-                let _ = DeleteObject(self.bitmap as HBITMAP);
+static OVERLAY_VIEW: OnceLock<Mutex<OverlayViewModel>> = OnceLock::new();
+static OVERLAY_WINDOWS: OnceLock<Mutex<HashMap<isize, WindowRenderState>>> = OnceLock::new();
+static BACKDROP_CACHE: OnceLock<Mutex<Vec<(BackdropCacheKey, isize)>>> = OnceLock::new();
+static OVERLAY_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
+static FLYOUT_CHECK_ENABLED: AtomicBool = AtomicBool::new(true);
+static OVERLAY_CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// 控制遮罩定时器是否向宿主投递 `WM_APP_SHELL_FLYOUT_CHECK`（虚拟屏扩展模式下关闭以消除无效唤醒）。
+pub fn set_flyout_check_enabled(enabled: bool) {
+    FLYOUT_CHECK_ENABLED.store(enabled, Ordering::Release);
+}
+
+fn backdrop_cache() -> &'static Mutex<Vec<(BackdropCacheKey, isize)>> {
+    BACKDROP_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_BACKDROP_CACHE_ENTRIES)))
+}
+
+/// 释放跨锁屏复用的背景静态位图缓存（在程序退出且所有遮罩窗口已销毁后调用）。
+pub fn clear_backdrop_cache() {
+    if let Ok(mut cache) = backdrop_cache().lock() {
+        for (_, raw) in cache.drain(..) {
+            if raw != 0 {
+                unsafe {
+                    let _ = DeleteObject(raw as HBITMAP);
+                }
             }
-            self.bitmap = 0;
         }
     }
 }
 
+#[inline]
+pub fn normalize_dpi_bucket(dpi: u32) -> u32 {
+    if dpi >= 96 { dpi } else { 96 }
+}
+
+/// 拦截外部（如虚拟屏切主屏瞬间的跨屏 DPI 广播）对遮罩窗口发起的非预期 `cx`/`cy` 缩放。
+pub fn clamp_external_overlay_resize(
+    flags: u32,
+    req_cx: i32,
+    req_cy: i32,
+    expected_w: i32,
+    expected_h: i32,
+    internal_pos_updating: bool,
+) -> Option<(i32, i32)> {
+    if internal_pos_updating || (flags & SWP_NOSIZE) != 0 || expected_w <= 0 || expected_h <= 0 {
+        return None;
+    }
+    if req_cx != expected_w || req_cy != expected_h {
+        Some((expected_w, expected_h))
+    } else {
+        None
+    }
+}
+
+/// 在后台线程按当前显示器真实物理尺寸与有效 DPI 预热静态背景缓存（消除首次锁屏像素生成耗时与高分屏缓存未命中，跳过停靠态虚拟屏）。
+pub fn prewarm_backdrops_for_current_monitors(background: LockBackground) {
+    let excluded_vdd = crate::display_session::active_mtt_vdd_device_names();
+    let monitors = enumerate_monitors();
+    for mon in monitors {
+        if excluded_vdd
+            .iter()
+            .any(|vdd| vdd.eq_ignore_ascii_case(&mon.device_name))
+        {
+            continue;
+        }
+        let width = mon.width.max(320);
+        let height = mon.height.max(240);
+        let dpi_bucket = normalize_dpi_bucket(mon.dpi);
+        let dpi_scale = (dpi_bucket as f32 / 96.0).clamp(1.0, 3.0);
+        let cache_key = BackdropCacheKey {
+            width,
+            height,
+            dpi_bucket,
+            is_primary: mon.is_primary,
+            background,
+        };
+        let exists = backdrop_cache()
+            .lock()
+            .map(|cache| cache.iter().any(|(k, _)| *k == cache_key))
+            .unwrap_or(false);
+        if exists {
+            continue;
+        }
+        let layout = compute_standby_layout(width, height, dpi_scale, mon.is_primary);
+        let built = unsafe {
+            build_static_backdrop_bitmap(
+                null_mut(),
+                width,
+                height,
+                mon.is_primary,
+                background,
+                &layout,
+            )
+        };
+        if built.is_null() {
+            continue;
+        }
+        let evicted = backdrop_cache()
+            .lock()
+            .ok()
+            .and_then(|mut cache| {
+                insert_bounded_cache(
+                    &mut cache,
+                    cache_key,
+                    built as isize,
+                    MAX_BACKDROP_CACHE_ENTRIES,
+                )
+            })
+            .unwrap_or(0);
+        if evicted != 0 {
+            unsafe {
+                let _ = DeleteObject(evicted as HBITMAP);
+            }
+        }
+    }
+}
+
+/// 判断已有遮罩窗口能否直接通过 `SetWindowPos` 原地平移复用（避免显示拓扑变更时销毁重建引发 DWM 阻塞与闪黑）。
+pub fn can_reuse_overlay_window(existing: &MonitorDesc, target: &MonitorDesc) -> bool {
+    !existing.device_name.is_empty()
+        && existing
+            .device_name
+            .eq_ignore_ascii_case(&target.device_name)
+        && existing.width == target.width
+        && existing.height == target.height
+        && normalize_dpi_bucket(existing.dpi) == normalize_dpi_bucket(target.dpi)
+        && existing.is_primary == target.is_primary
+}
+
+fn insert_bounded_cache<K: PartialEq, V>(
+    entries: &mut Vec<(K, V)>,
+    key: K,
+    value: V,
+    max_entries: usize,
+) -> Option<V> {
+    if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+        let (_, old) = entries.remove(pos);
+        entries.push((key, value));
+        return Some(old);
+    }
+    let evicted = if entries.len() >= max_entries {
+        Some(entries.remove(0).1)
+    } else {
+        None
+    };
+    entries.push((key, value));
+    evicted
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorDesc {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+    pub is_primary: bool,
+    pub device_name: String,
+}
+
 struct WindowRenderState {
     is_primary: bool,
+    device_name: String,
+    expected_w: i32,
+    expected_h: i32,
+    dpi_bucket: u32,
+    internal_pos_updating: bool,
+    logged_backdrop_hit: bool,
     input_zone_rect: Option<RECT>,
     clock_zone_rect: Option<RECT>,
-    backdrop: Option<CachedBackdrop>,
 }
 
 fn default_view_model() -> OverlayViewModel {
@@ -145,7 +292,9 @@ pub fn enumerate_monitors() -> Vec<MonitorDesc> {
             y,
             width,
             height,
+            dpi: 96,
             is_primary: true,
+            device_name: String::new(),
         });
     } else if !monitors.iter().any(|m| m.is_primary) {
         monitors[0].is_primary = true;
@@ -161,31 +310,36 @@ unsafe extern "system" fn monitor_enum_proc(
     dw_data: LPARAM,
 ) -> i32 {
     let list = unsafe { &mut *(dw_data as *mut Vec<MonitorDesc>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        rcMonitor: RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        rcWork: RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        dwFlags: 0,
-    };
-    if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
-        let w = (info.rcMonitor.right - info.rcMonitor.left).max(1);
-        let h = (info.rcMonitor.bottom - info.rcMonitor.top).max(1);
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmonitor, (&mut info as *mut MONITORINFOEXW).cast()) } != 0 {
+        let rc = info.monitorInfo.rcMonitor;
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let dpi = if unsafe {
+            GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+        } == 0
+        {
+            normalize_dpi_bucket(dpi_x)
+        } else {
+            96
+        };
+        let len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..len]);
         list.push(MonitorDesc {
-            x: info.rcMonitor.left,
-            y: info.rcMonitor.top,
+            x: rc.left,
+            y: rc.top,
             width: w,
             height: h,
-            is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            dpi,
+            is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            device_name,
         });
     }
     1
@@ -222,6 +376,8 @@ fn ensure_overlay_class_registered() -> Result<(), String> {
 struct MonitorOverlayWindow {
     hwnd: HWND,
     is_primary: bool,
+    band: u32,
+    desc: MonitorDesc,
 }
 
 impl MonitorOverlayWindow {
@@ -237,22 +393,17 @@ impl MonitorOverlayWindow {
         let ex_style =
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
 
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP,
-                mon.x,
-                mon.y,
-                mon.width,
-                mon.height,
-                null_mut(),
-                null_mut(),
-                hinstance,
-                null(),
-            )
-        };
+        let (hwnd, band) = create_window_in_uiaccess_band(
+            ex_style,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            mon.x,
+            mon.y,
+            mon.width,
+            mon.height,
+            hinstance,
+        );
         if hwnd.is_null() {
             return Err("创建显示器隐私遮罩窗口失败".to_string());
         }
@@ -274,29 +425,66 @@ impl MonitorOverlayWindow {
             );
         }
 
+        // 禁用 DWM 窗口过渡动画并启用 DWMWA_EXCLUDED_FROM_PEEK（防止 Aero Peek / 显示桌面悬停透视底层画面）
+        let flag_on: i32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&flag_on as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_EXCLUDED_FROM_PEEK as u32,
+                (&flag_on as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+
+        let pinned_dpi = normalize_dpi_bucket(mon.dpi);
         if let Ok(mut map) = overlay_windows().lock() {
             map.insert(
                 hwnd as isize,
                 WindowRenderState {
                     is_primary: mon.is_primary,
+                    device_name: mon.device_name.clone(),
+                    expected_w: mon.width,
+                    expected_h: mon.height,
+                    dpi_bucket: pinned_dpi,
+                    internal_pos_updating: false,
+                    logged_backdrop_hit: false,
                     input_zone_rect: None,
                     clock_zone_rect: None,
-                    backdrop: None,
                 },
             );
         }
 
+        crate::diag::log(&format!(
+            "overlay create hwnd=0x{:X} band={band} dev={} primary={} rect=({},{},{}x{}) dpi={}",
+            hwnd as usize,
+            mon.device_name,
+            mon.is_primary,
+            mon.x,
+            mon.y,
+            mon.width,
+            mon.height,
+            pinned_dpi
+        ));
+
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                mon.x,
-                mon.y,
-                mon.width,
-                mon.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+        }
+        set_overlay_window_pos_internal(
+            hwnd,
+            mon.x,
+            mon.y,
+            mon.width,
+            mon.height,
+            pinned_dpi,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        unsafe {
             let _ = InvalidateRect(hwnd, null(), 1);
             let _ = UpdateWindow(hwnd);
             if mon.is_primary {
@@ -310,9 +498,12 @@ impl MonitorOverlayWindow {
             }
         }
 
+        let is_primary = mon.is_primary;
         Ok(Self {
             hwnd,
-            is_primary: mon.is_primary,
+            is_primary,
+            band,
+            desc: mon,
         })
     }
 
@@ -385,19 +576,71 @@ impl Drop for MonitorOverlayWindow {
     }
 }
 
+pub fn filter_overlay_monitors(
+    monitors: Vec<MonitorDesc>,
+    excluded_devices: &[String],
+    preferred_primary_device: Option<&str>,
+) -> Vec<MonitorDesc> {
+    let mut filtered: Vec<MonitorDesc> = monitors
+        .into_iter()
+        .filter(|m| {
+            !excluded_devices
+                .iter()
+                .any(|ex| !ex.is_empty() && ex.eq_ignore_ascii_case(&m.device_name))
+        })
+        .collect();
+    if filtered.is_empty() {
+        return filtered;
+    }
+    if let Some(pref) = preferred_primary_device
+        && let Some(pos) = filtered
+            .iter()
+            .position(|m| m.device_name.eq_ignore_ascii_case(pref))
+    {
+        for m in &mut filtered {
+            m.is_primary = false;
+        }
+        filtered[pos].is_primary = true;
+    } else if !filtered.iter().any(|m| m.is_primary) {
+        filtered[0].is_primary = true;
+    }
+    filtered.sort_by_key(|m| !m.is_primary);
+    filtered
+}
+
 pub struct PrivacyOverlay {
     windows: Vec<MonitorOverlayWindow>,
+    excluded_devices: Vec<String>,
+    preferred_primary_device: Option<String>,
 }
 
 impl PrivacyOverlay {
+    #[allow(dead_code)]
     pub fn show(owner_hwnd: HWND, initial_view: OverlayViewModel) -> Result<Self, String> {
+        Self::show_for_device_filter(owner_hwnd, initial_view, &[], None)
+    }
+
+    pub fn show_for_device_filter(
+        owner_hwnd: HWND,
+        initial_view: OverlayViewModel,
+        excluded_devices: &[String],
+        preferred_primary_device: Option<&str>,
+    ) -> Result<Self, String> {
         ensure_overlay_class_registered()?;
         OVERLAY_OWNER_HWND.store(owner_hwnd as isize, Ordering::Release);
         if let Ok(mut guard) = overlay_view().lock() {
             *guard = initial_view;
         }
 
-        let monitors = enumerate_monitors();
+        let monitors = filter_overlay_monitors(
+            enumerate_monitors(),
+            excluded_devices,
+            preferred_primary_device,
+        );
+        if monitors.is_empty() {
+            OVERLAY_OWNER_HWND.store(0, Ordering::Release);
+            return Err("未找到可覆盖的物理显示器".to_string());
+        }
         let mut windows = Vec::with_capacity(monitors.len());
         for mon in monitors {
             match MonitorOverlayWindow::create(mon) {
@@ -410,7 +653,11 @@ impl PrivacyOverlay {
             }
         }
 
-        Ok(Self { windows })
+        Ok(Self {
+            windows,
+            excluded_devices: excluded_devices.to_vec(),
+            preferred_primary_device: preferred_primary_device.map(ToOwned::to_owned),
+        })
     }
 
     pub fn update_view(&self, view: OverlayViewModel) {
@@ -456,17 +703,119 @@ impl PrivacyOverlay {
         }
     }
 
+    pub fn all_in_uiaccess_band(&self) -> bool {
+        !self.windows.is_empty() && self.windows.iter().all(|w| w.band == ZBID_UIACCESS)
+    }
+
     pub fn ensure_topmost(&self) {
         for w in &self.windows {
             w.ensure_topmost();
         }
     }
 
+    pub fn update_excluded_devices(&mut self, excluded_devices: &[String]) {
+        self.excluded_devices = excluded_devices.to_vec();
+    }
+
+    pub fn update_preferred_primary_device(&mut self, preferred_primary_device: Option<&str>) {
+        self.preferred_primary_device = preferred_primary_device.map(ToOwned::to_owned);
+    }
+
     pub fn sync_monitors_and_topmost(&mut self, view: OverlayViewModel) {
         if let Ok(mut guard) = overlay_view().lock() {
             *guard = view;
         }
-        let monitors = enumerate_monitors();
+        let monitors = filter_overlay_monitors(
+            enumerate_monitors(),
+            &self.excluded_devices,
+            self.preferred_primary_device.as_deref(),
+        );
+        if monitors.is_empty() {
+            return;
+        }
+        if self.windows.len() == monitors.len()
+            && self
+                .windows
+                .iter()
+                .zip(monitors.iter())
+                .all(|(w, m)| w.desc == *m)
+        {
+            self.ensure_topmost();
+            return;
+        }
+        // 当各显示器仅坐标发生平移（尺寸/主副角色/设备名不变）时，直接 SetWindowPos 复用现有 HWND，避免重建造成数百毫秒 DWM 卡顿
+        if self.windows.len() == monitors.len()
+            && monitors.iter().all(|m| {
+                self.windows
+                    .iter()
+                    .any(|w| can_reuse_overlay_window(&w.desc, m))
+            })
+        {
+            for m in monitors {
+                if let Some(win) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| can_reuse_overlay_window(&w.desc, &m))
+                {
+                    let mut cur = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let got_rect = unsafe { GetWindowRect(win.hwnd, &mut cur) } != 0;
+                    let same_pos = got_rect && cur.left == m.x && cur.top == m.y;
+                    let same_size = got_rect
+                        && (cur.right - cur.left) == m.width
+                        && (cur.bottom - cur.top) == m.height;
+                    if same_pos && same_size {
+                        win.ensure_topmost();
+                    } else {
+                        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                        if same_size {
+                            flags |= SWP_NOSIZE;
+                        }
+                        if same_pos {
+                            flags |= SWP_NOMOVE;
+                        }
+                        crate::diag::log(&format!(
+                            "overlay reuse-move hwnd=0x{:X} dev={} ({},{},{}x{}) -> ({},{},{}x{}) dpi={}",
+                            win.hwnd as usize,
+                            m.device_name,
+                            cur.left,
+                            cur.top,
+                            cur.right - cur.left,
+                            cur.bottom - cur.top,
+                            m.x,
+                            m.y,
+                            m.width,
+                            m.height,
+                            normalize_dpi_bucket(m.dpi)
+                        ));
+                        set_overlay_window_pos_internal(
+                            win.hwnd,
+                            m.x,
+                            m.y,
+                            m.width,
+                            m.height,
+                            normalize_dpi_bucket(m.dpi),
+                            flags,
+                        );
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, null(), 0);
+                            let _ = UpdateWindow(win.hwnd);
+                        }
+                    }
+                    win.desc = m;
+                }
+            }
+            return;
+        }
+        crate::diag::log(&format!(
+            "overlay sync rebuild old_count={} new_count={}",
+            self.windows.len(),
+            monitors.len()
+        ));
         let mut rebuilt = Vec::with_capacity(monitors.len());
         for mon in monitors {
             match MonitorOverlayWindow::create(mon) {
@@ -509,6 +858,33 @@ fn has_external_window_above(hwnd: HWND) -> bool {
     false
 }
 
+fn set_overlay_window_pos_internal(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    dpi_bucket: u32,
+    flags: u32,
+) {
+    if let Ok(mut map) = overlay_windows().lock()
+        && let Some(st) = map.get_mut(&(hwnd as isize))
+    {
+        st.expected_w = width;
+        st.expected_h = height;
+        st.dpi_bucket = normalize_dpi_bucket(dpi_bucket);
+        st.internal_pos_updating = true;
+    }
+    unsafe {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags);
+    }
+    if let Ok(mut map) = overlay_windows().lock()
+        && let Some(st) = map.get_mut(&(hwnd as isize))
+    {
+        st.internal_pos_updating = false;
+    }
+}
+
 fn ensure_single_overlay_topmost(hwnd: HWND) {
     if hwnd.is_null() {
         return;
@@ -548,6 +924,60 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
+        WM_DPICHANGED => {
+            // 遮罩窗口严格绑定物理显示器原始像素与固定 DPI，拒绝虚拟屏切换瞬间的跨屏 WM_DPICHANGED 缩放
+            let req_dpi_x = (w_param & 0xFFFF) as u32;
+            let req_dpi_y = ((w_param >> 16) & 0xFFFF) as u32;
+            let pinned = overlay_windows().lock().ok().and_then(|map| {
+                map.get(&(hwnd as isize))
+                    .map(|st| (st.device_name.clone(), st.dpi_bucket))
+            });
+            crate::diag::log(&format!(
+                "overlay WM_DPICHANGED suppressed hwnd=0x{:X} req={}x{} pinned={pinned:?}",
+                hwnd as usize, req_dpi_x, req_dpi_y
+            ));
+            0
+        }
+        WM_WINDOWPOSCHANGING => {
+            if l_param != 0 {
+                let wp = unsafe { &mut *(l_param as *mut WINDOWPOS) };
+                let clamped = overlay_windows().lock().ok().and_then(|map| {
+                    let st = map.get(&(hwnd as isize))?;
+                    let (ew, eh) = clamp_external_overlay_resize(
+                        wp.flags,
+                        wp.cx,
+                        wp.cy,
+                        st.expected_w,
+                        st.expected_h,
+                        st.internal_pos_updating,
+                    )?;
+                    Some((ew, eh, st.device_name.clone()))
+                });
+                if let Some((ew, eh, dev)) = clamped {
+                    let old_cx = wp.cx;
+                    let old_cy = wp.cy;
+                    wp.cx = ew;
+                    wp.cy = eh;
+                    crate::diag::log(&format!(
+                        "overlay WM_WINDOWPOSCHANGING clamped resize hwnd=0x{:X} dev={dev} req={old_cx}x{old_cy} -> {ew}x{eh} flags=0x{:X}",
+                        hwnd as usize, wp.flags
+                    ));
+                }
+            }
+            0
+        }
+        WM_WINDOWPOSCHANGED => {
+            if l_param != 0 {
+                let wp = unsafe { &*(l_param as *const WINDOWPOS) };
+                if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) {
+                    crate::diag::log(&format!(
+                        "overlay WM_WINDOWPOSCHANGED hwnd=0x{:X} rect=({},{},{}x{}) flags=0x{:X}",
+                        hwnd as usize, wp.x, wp.y, wp.cx, wp.cy, wp.flags
+                    ));
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
         WM_DISPLAYCHANGE => {
             let owner = OVERLAY_OWNER_HWND.load(Ordering::Acquire) as HWND;
             if !owner.is_null() {
@@ -560,15 +990,19 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TIMER => {
             if w_param == TOPMOST_GUARD_TIMER_ID {
                 ensure_all_overlays_topmost();
-                let owner = OVERLAY_OWNER_HWND.load(Ordering::Acquire) as HWND;
-                if !owner.is_null() {
-                    request_flyout_check(owner);
+                if FLYOUT_CHECK_ENABLED.load(Ordering::Acquire) {
+                    let owner = OVERLAY_OWNER_HWND.load(Ordering::Acquire) as HWND;
+                    if !owner.is_null() {
+                        request_flyout_check(owner);
+                    }
                 }
             } else if w_param == LOCK_TICK_TIMER_ID {
                 ensure_all_overlays_topmost();
                 let owner = OVERLAY_OWNER_HWND.load(Ordering::Acquire) as HWND;
                 if !owner.is_null() {
-                    request_flyout_check(owner);
+                    if FLYOUT_CHECK_ENABLED.load(Ordering::Acquire) {
+                        request_flyout_check(owner);
+                    }
                     unsafe {
                         let _ = PostMessageW(owner, WM_APP_LOCK_TICK, 0, 0);
                     }
@@ -696,15 +1130,17 @@ fn paint_overlay_window(hwnd: HWND) {
     let width = (client.right - client.left).max(320);
     let height = (client.bottom - client.top).max(240);
 
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let dpi_bucket = if dpi >= 96 { dpi } else { 96 };
-    let dpi_scale = (dpi_bucket as f32 / 96.0).clamp(1.0, 3.0);
-
-    let is_primary = overlay_windows()
+    let (is_primary, pinned_dpi) = overlay_windows()
         .lock()
         .ok()
-        .and_then(|map| map.get(&(hwnd as isize)).map(|s| s.is_primary))
-        .unwrap_or(true);
+        .and_then(|map| {
+            map.get(&(hwnd as isize))
+                .map(|s| (s.is_primary, Some(s.dpi_bucket)))
+        })
+        .unwrap_or((true, None));
+    let dpi_bucket =
+        pinned_dpi.unwrap_or_else(|| normalize_dpi_bucket(unsafe { GetDpiForWindow(hwnd) }));
+    let dpi_scale = (dpi_bucket as f32 / 96.0).clamp(1.0, 3.0);
 
     let layout = compute_standby_layout(width, height, dpi_scale, is_primary);
 
@@ -810,25 +1246,62 @@ fn get_or_build_backdrop(
     layout: &StandbyLayout,
 ) -> Option<HBITMAP> {
     let key = hwnd as isize;
-    if let Ok(map) = overlay_windows().lock()
-        && let Some(st) = map.get(&key)
-        && let Some(bg) = st.backdrop.as_ref()
-        && bg.width == width
-        && bg.height == height
-        && bg.dpi_bucket == dpi_bucket
-        && bg.is_primary == is_primary
-        && bg.background == background
-        && bg.bitmap != 0
+    let cache_key = BackdropCacheKey {
+        width,
+        height,
+        dpi_bucket,
+        is_primary,
+        background,
+    };
+    let mut cached_bmp = None;
+    if let Ok(mut cache) = backdrop_cache().lock()
+        && let Some(pos) = cache.iter().position(|(k, _)| *k == cache_key)
     {
-        return Some(bg.bitmap as HBITMAP);
+        let entry = cache.remove(pos);
+        let raw = entry.1;
+        cache.push(entry);
+        if raw != 0 {
+            cached_bmp = Some(raw as HBITMAP);
+        }
     }
 
-    let bmp =
-        unsafe { build_static_backdrop_bitmap(hdc, width, height, is_primary, background, layout) };
-    if bmp.is_null() {
-        return None;
-    }
+    let was_cache_hit = cached_bmp.is_some();
+    let bmp = if let Some(hit) = cached_bmp {
+        hit
+    } else {
+        let tb = Instant::now();
+        let built = unsafe {
+            build_static_backdrop_bitmap(hdc, width, height, is_primary, background, layout)
+        };
+        if built.is_null() {
+            return None;
+        }
+        crate::diag::log(&format!(
+            "overlay backdrop BUILD hwnd=0x{:X} size={width}x{height} dpi={dpi_bucket} primary={is_primary} ms={}",
+            hwnd as usize,
+            tb.elapsed().as_millis()
+        ));
+        let evicted = backdrop_cache()
+            .lock()
+            .ok()
+            .and_then(|mut cache| {
+                insert_bounded_cache(
+                    &mut cache,
+                    cache_key,
+                    built as isize,
+                    MAX_BACKDROP_CACHE_ENTRIES,
+                )
+            })
+            .unwrap_or(0);
+        if evicted != 0 {
+            unsafe {
+                let _ = DeleteObject(evicted as HBITMAP);
+            }
+        }
+        built
+    };
 
+    let mut log_first_hit = false;
     if let Ok(mut map) = overlay_windows().lock()
         && let Some(st) = map.get_mut(&key)
     {
@@ -838,14 +1311,16 @@ fn get_or_build_backdrop(
         } else {
             None
         };
-        st.backdrop = Some(CachedBackdrop {
-            width,
-            height,
-            dpi_bucket,
-            is_primary,
-            background,
-            bitmap: bmp as isize,
-        });
+        if was_cache_hit && !st.logged_backdrop_hit {
+            st.logged_backdrop_hit = true;
+            log_first_hit = true;
+        }
+    }
+    if log_first_hit {
+        crate::diag::log(&format!(
+            "overlay backdrop HIT hwnd=0x{:X} size={width}x{height} dpi={dpi_bucket} primary={is_primary}",
+            hwnd as usize
+        ));
     }
     Some(bmp)
 }
@@ -1951,6 +2426,61 @@ mod tests {
     }
 
     #[test]
+    fn filter_overlay_monitors_excludes_virtual_display_and_prefers_original_primary() {
+        let monitors = vec![
+            MonitorDesc {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                dpi: 96,
+                is_primary: true,
+                device_name: r"\\.\DISPLAY3".to_string(),
+            },
+            MonitorDesc {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                dpi: 96,
+                is_primary: false,
+                device_name: r"\\.\DISPLAY1".to_string(),
+            },
+            MonitorDesc {
+                x: 3840,
+                y: 0,
+                width: 1080,
+                height: 1920,
+                dpi: 96,
+                is_primary: false,
+                device_name: r"\\.\DISPLAY2".to_string(),
+            },
+        ];
+
+        let filtered = filter_overlay_monitors(
+            monitors,
+            &[r"\\.\display3".to_string()],
+            Some(r"\\.\DISPLAY1"),
+        );
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].device_name, r"\\.\DISPLAY1");
+        assert!(filtered[0].is_primary);
+        assert_eq!(filtered[1].device_name, r"\\.\DISPLAY2");
+        assert!(!filtered[1].is_primary);
+    }
+
+    #[test]
+    fn backdrop_bounded_cache_hits_promotes_and_evicts_oldest() {
+        let mut cache: Vec<(u32, i32)> = Vec::new();
+        assert_eq!(insert_bounded_cache(&mut cache, 1, 10, 2), None);
+        assert_eq!(insert_bounded_cache(&mut cache, 2, 20, 2), None);
+        // 命中 key=1 会提升为最新，随后插入 key=3 应淘汰 key=2
+        assert_eq!(insert_bounded_cache(&mut cache, 1, 11, 2), Some(10));
+        assert_eq!(insert_bounded_cache(&mut cache, 3, 30, 2), Some(20));
+        assert_eq!(cache, vec![(1, 11), (3, 30)]);
+    }
+
+    #[test]
     fn screen_layout_fits_both_landscape_primary_and_portrait_secondary() {
         let primary = compute_standby_layout(1920, 1080, 1.0, true);
         assert!(primary.clock_zone.left > 0 && primary.clock_zone.right < 1920);
@@ -2021,6 +2551,85 @@ mod tests {
             DeleteDC(dc);
             DeleteObject(bmp);
             ReleaseDC(null_mut(), screen_dc);
+        }
+    }
+
+    #[test]
+    fn can_reuse_overlay_window_matches_device_size_dpi_and_role() {
+        let base = MonitorDesc {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi: 96,
+            is_primary: true,
+            device_name: r"\\.\DISPLAY1".to_string(),
+        };
+        let moved = MonitorDesc {
+            x: 1920,
+            y: 0,
+            ..base.clone()
+        };
+        let resized = MonitorDesc {
+            width: 2560,
+            ..moved.clone()
+        };
+        let dpi_changed = MonitorDesc {
+            dpi: 120,
+            ..moved.clone()
+        };
+        let role_changed = MonitorDesc {
+            is_primary: false,
+            ..moved.clone()
+        };
+        let renamed = MonitorDesc {
+            device_name: r"\\.\DISPLAY2".to_string(),
+            ..moved.clone()
+        };
+        let empty_name = MonitorDesc {
+            device_name: String::new(),
+            ..base.clone()
+        };
+        assert!(can_reuse_overlay_window(&base, &moved));
+        assert!(!can_reuse_overlay_window(&base, &resized));
+        assert!(!can_reuse_overlay_window(&base, &dpi_changed));
+        assert!(!can_reuse_overlay_window(&base, &role_changed));
+        assert!(!can_reuse_overlay_window(&base, &renamed));
+        assert!(!can_reuse_overlay_window(&empty_name, &moved));
+
+        // 验证外部非预期 resize 钳制逻辑
+        assert_eq!(
+            clamp_external_overlay_resize(0, 2400, 1350, 1920, 1080, false),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            clamp_external_overlay_resize(SWP_NOSIZE, 2400, 1350, 1920, 1080, false),
+            None
+        );
+        assert_eq!(
+            clamp_external_overlay_resize(0, 2400, 1350, 1920, 1080, true),
+            None
+        );
+        assert_eq!(
+            clamp_external_overlay_resize(0, 1920, 1080, 1920, 1080, false),
+            None
+        );
+
+        // 确认后台预热传入 null HDC 也能正常构建 DIB 位图
+        let layout = compute_standby_layout(320, 180, 1.0, true);
+        let bmp = unsafe {
+            build_static_backdrop_bitmap(
+                null_mut(),
+                320,
+                180,
+                true,
+                LockBackground::Starfield,
+                &layout,
+            )
+        };
+        assert!(!bmp.is_null());
+        unsafe {
+            let _ = DeleteObject(bmp);
         }
     }
 }

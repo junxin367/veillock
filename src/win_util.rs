@@ -5,6 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, MAX_PATH, SYSTEMTIME};
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -40,6 +41,30 @@ pub fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// 解码 Windows 外部子进程输出字节：优先严格按 UTF-8 解析，失败时自动回退系统本地代码页（如中文 Windows GBK/CP936），杜绝弹窗乱码。
+pub fn decode_process_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.trim().to_string();
+    }
+    let len = bytes.len().min(i32::MAX as usize) as i32;
+    let needed = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+        .trim()
+        .to_string()
 }
 
 /// 启用 Per-Monitor V2 DPI 感知，确保高分屏下虚拟桌面坐标与物理像素一致。
@@ -313,5 +338,18 @@ mod tests {
     fn load_app_icon_returns_valid_handle() {
         let icon = load_app_icon(32, 32);
         assert!(!icon.is_null());
+    }
+
+    #[test]
+    fn decode_process_output_handles_utf8_and_non_utf8_bytes_cleanly() {
+        assert_eq!(decode_process_output(b""), "");
+        assert_eq!(
+            decode_process_output("  权限不足\r\n".as_bytes()),
+            "权限不足"
+        );
+        let non_utf8 = [0xB4u8, 0xED, 0xCE, 0xF3];
+        let decoded = decode_process_output(&non_utf8);
+        assert!(!decoded.is_empty());
+        assert!(!decoded.contains('\u{FFFD}'));
     }
 }

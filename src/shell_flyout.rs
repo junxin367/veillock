@@ -27,7 +27,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS,
 };
 
-use crate::input_hook::current_monotonic_ms;
+use crate::display_session::force_restore_foreground_window;
+use crate::input_hook::{VEILLOCK_SYNTH_EXTRA_INFO, current_monotonic_ms};
 use crate::messages::WM_APP_SHELL_FLYOUT_CHECK;
 
 const OBJID_WINDOW: i32 = 0;
@@ -335,7 +336,10 @@ fn is_foreground_in_flyouts(open_flyouts: &[OpenFlyout]) -> bool {
     fg_pid != 0 && open_flyouts.iter().any(|f| f.pid == fg_pid)
 }
 
-fn focus_shell_window() {
+fn focus_preferred_or_shell_window(preferred_fg: Option<(isize, u32)>) {
+    if force_restore_foreground_window(preferred_fg) {
+        return;
+    }
     let shell_hwnd = unsafe { GetShellWindow() };
     if !shell_hwnd.is_null() {
         unsafe {
@@ -351,10 +355,10 @@ fn send_escape_key() {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_ESCAPE,
-                    wScan: 0,
+                    wScan: 1,
                     dwFlags: 0,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: VEILLOCK_SYNTH_EXTRA_INFO,
                 },
             },
         },
@@ -363,10 +367,10 @@ fn send_escape_key() {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_ESCAPE,
-                    wScan: 0,
+                    wScan: 1,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: VEILLOCK_SYNTH_EXTRA_INFO,
                 },
             },
         },
@@ -380,30 +384,44 @@ fn send_escape_key() {
     }
 }
 
-/// 锁屏进入瞬间执行一次主动收起：先切前台到桌面触发 light-dismiss，
-/// 若短暂等待后仍有弹层未关闭且确认前台属于该弹层进程，再补发注入 `VK_ESCAPE`。
-pub fn dismiss_open_shell_flyouts_on_lock_entry() {
+/// 锁屏进入瞬间执行一次主动收起：优先将焦点切回锁屏前的业务窗口（无则回退桌面）触发 light-dismiss，
+/// 若短暂等待后仍有弹层未关闭且确认前台属于该弹层进程，再补发注入 `VK_ESCAPE` 并归还业务窗口焦点。
+pub fn dismiss_open_shell_flyouts_on_lock_entry_with_target(preferred_fg: Option<(isize, u32)>) {
     let open = find_open_shell_flyouts();
     if open.is_empty() {
         return;
     }
-    focus_shell_window();
+    focus_preferred_or_shell_window(preferred_fg);
     std::thread::sleep(LOCK_ENTRY_SETTLE_DELAY);
     let remaining = find_open_shell_flyouts();
     if !remaining.is_empty() && is_foreground_in_flyouts(&remaining) {
         send_escape_key();
+        let _ = force_restore_foreground_window(preferred_fg);
     }
 }
 
-/// 锁屏运行期执行一次带状态机冷却的弹层收起；返回是否检测到了打开中的系统弹层。
-pub fn dismiss_open_shell_flyouts_guarded(state: &mut FlyoutDismissState) -> bool {
+/// 锁屏运行期执行一次带状态机冷却的弹层收起，并将前台焦点归还给普通业务窗口（避免 `SearchHost.exe` 等高段弹层霸占焦点阻塞低权限 CUA）。
+pub fn dismiss_open_shell_flyouts_guarded_with_target(
+    state: &mut FlyoutDismissState,
+    preferred_fg: Option<(isize, u32)>,
+) -> bool {
     let open = find_open_shell_flyouts();
     let fg_is_flyout = !open.is_empty() && is_foreground_in_flyouts(&open);
     let action = state.decide(!open.is_empty(), fg_is_flyout, current_monotonic_ms());
     match action {
         DismissAction::None => {}
-        DismissAction::FocusShellWindow => focus_shell_window(),
-        DismissAction::SendEscapeToForegroundFlyout => send_escape_key(),
+        DismissAction::FocusShellWindow => {
+            crate::diag::log(&format!(
+                "shell_flyout dismiss stray flyout count={} -> focus preferred_fg={preferred_fg:?}",
+                open.len()
+            ));
+            focus_preferred_or_shell_window(preferred_fg);
+        }
+        DismissAction::SendEscapeToForegroundFlyout => {
+            crate::diag::log("shell_flyout dismiss stray flyout -> send VK_ESCAPE + restore fg");
+            send_escape_key();
+            let _ = force_restore_foreground_window(preferred_fg);
+        }
     }
     !open.is_empty()
 }

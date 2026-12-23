@@ -59,7 +59,7 @@
 - **覆盖升级**：直接运行新版安装程序即可，安装程序会自动定位原安装目录、关闭运行中的旧进程、同步更新已开启的开机自启任务路径，并完整保留 `%LOCALAPPDATA%\VeilLock\config.txt` 中的密码与偏好设置。
 - **静默安装 / 升级**：支持标准 NSIS 静默参数：
   ```powershell
-  .\VeilLock-Setup-0.1.2-x64.exe /S
+  .\VeilLock-Setup-0.2.0-x64.exe /S
   ```
 
 ### 方式二：应用内一键检查更新
@@ -140,6 +140,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```powershell
 # 1. 更新 Cargo.toml 与 app.manifest 中的版本号并提交代码
 # 2. 打标签并推送，自动触发 Release 工作流编译发布
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.2.0
+git push origin v0.2.0
 ```

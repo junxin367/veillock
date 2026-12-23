@@ -8,6 +8,8 @@ mod aa_draw;
 mod autostart;
 mod config;
 mod crypto;
+mod diag;
+mod display_session;
 mod input_hook;
 mod keyboard_filter;
 mod main_window;
@@ -19,8 +21,10 @@ mod self_test;
 mod shell_flyout;
 mod theme;
 mod tray;
+mod uiaccess;
 mod unlock_state;
 mod updater;
+mod virtual_display;
 mod win_l_takeover;
 mod win_util;
 
@@ -90,8 +94,65 @@ fn notify_existing_instance_show_main() {
 
 fn main() {
     enable_dpi_awareness();
+    diag::init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--restore-display") {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        display_session::cleanup_legacy_dwm_mode_change_policy();
+        let res = display_session::recover_display_if_needed();
+        display_session::teardown_warm_vdd(true);
+        match res {
+            Ok(true) => println!("已恢复原有显示拓扑与窗口位置。"),
+            Ok(false) => println!("未检测到待恢复的显示快照。"),
+            Err(err) => {
+                diag::flush();
+                eprintln!("恢复显示配置失败: {err}");
+                std::process::exit(1);
+            }
+        }
+        diag::flush();
+        return;
+    }
+    if args.iter().any(|a| a == "--setup-vdd") {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        let enable_mode = !args.iter().any(|a| a == "--disable");
+        if let Ok(cfg_path) = default_config_path() {
+            let _ = config::set_config_virtual_display_mode_if_exists(&cfg_path, enable_mode);
+        }
+        display_session::cleanup_legacy_dwm_mode_change_policy();
+        display_session::teardown_warm_vdd(true);
+        if !enable_mode {
+            println!("已关闭虚拟屏扩展模式。");
+            diag::flush();
+            return;
+        }
+        let outcome = match virtual_display::query_mtt_vdd_status() {
+            virtual_display::VirtualDisplayDriverStatus::InstalledReady { .. } => Ok(()),
+            virtual_display::VirtualDisplayDriverStatus::InstalledDisabled { .. } => {
+                virtual_display::enable_mtt_vdd_device()
+            }
+            virtual_display::VirtualDisplayDriverStatus::NotInstalled => {
+                virtual_display::install_mtt_vdd_driver()
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                println!("MttVDD 虚拟显示器驱动已就绪。");
+                diag::flush();
+            }
+            Err(err) => {
+                eprintln!("MttVDD 虚拟显示器驱动配置未完成: {err}");
+                diag::flush();
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--self-test") {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -124,6 +185,16 @@ fn main() {
                 );
                 return;
             }
+        }
+    }
+
+    match uiaccess::ensure_uiaccess_relaunch_if_needed(&args, SINGLE_INSTANCE_MUTEX) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(err) => {
+            diag::log(&format!(
+                "uiaccess relaunch skipped (fallback to desktop band): {err}"
+            ));
         }
     }
 

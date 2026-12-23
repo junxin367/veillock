@@ -26,9 +26,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HWND_BROADCAST, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
     PostMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW,
@@ -36,7 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::input_hook::is_injected_keyboard_flags;
+use crate::input_hook::{current_monotonic_ms, is_injected_keyboard_flags, send_win_menu_mask_tap};
 use crate::messages::WM_APP_REQUEST_LOCK;
 use crate::unlock_state::{
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
@@ -45,8 +43,6 @@ use crate::win_util::to_wide;
 
 /// 字母 `L` 的虚拟键码。
 pub const VK_L: u32 = b'L' as u32;
-/// 微软文档标注为 unassigned 的掩码虚键：与 `Win+L` 同按可阻止松开 `Win` 后弹出开始菜单。
-const MENU_MASK_VK: u16 = 0xE8;
 
 const POLICY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
 const POLICY_VALUE_NAME: &str = "DisableLockWorkstation";
@@ -85,15 +81,20 @@ pub enum WinLAction {
     SwallowAndLock,
 }
 
-/// 纯状态机：仅追踪被吞掉的 `L` 键，修饰键以系统实时物理状态为准，避免 UAC/睡眠丢 KEYUP 后误锁。
+/// 若吞掉的 `L` 键超过该时长仍未收到松键（例如 UAC/睡眠丢 KEYUP），自动复位状态避免下次 Win+L 被吞。
+pub const SWALLOWED_L_TIMEOUT_MS: u64 = 1500;
+
+/// 纯状态机：仅追踪被吞掉的 `L` 键（带超时自愈），修饰键以系统实时物理状态为准。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WinLDetector {
-    l_swallowed: bool,
+    l_swallowed_at_ms: Option<u64>,
 }
 
 impl WinLDetector {
     pub const fn new() -> Self {
-        Self { l_swallowed: false }
+        Self {
+            l_swallowed_at_ms: None,
+        }
     }
 
     pub fn process(
@@ -103,22 +104,27 @@ impl WinLDetector {
         injected: bool,
         os_win_down: bool,
         other_mods_down: bool,
+        now_ms: u64,
     ) -> WinLAction {
+        if let Some(at_ms) = self.l_swallowed_at_ms
+            && now_ms.saturating_sub(at_ms) >= SWALLOWED_L_TIMEOUT_MS
+        {
+            self.l_swallowed_at_ms = None;
+        }
         if injected || vk != VK_L {
             return WinLAction::PassThrough;
         }
         if !is_down {
-            if self.l_swallowed {
-                self.l_swallowed = false;
+            if self.l_swallowed_at_ms.take().is_some() {
                 return WinLAction::SwallowOnly;
             }
             return WinLAction::PassThrough;
         }
-        if self.l_swallowed {
+        if self.l_swallowed_at_ms.is_some() {
             return WinLAction::SwallowOnly;
         }
         if os_win_down && !other_mods_down {
-            self.l_swallowed = true;
+            self.l_swallowed_at_ms = Some(now_ms);
             WinLAction::SwallowAndLock
         } else {
             WinLAction::PassThrough
@@ -142,24 +148,57 @@ pub fn restore_disable_lock_policy() -> Result<(), String> {
     Ok(())
 }
 
+trait PolicyDwordStore {
+    fn read_dword(&self, subkey: &str, name: &str) -> Result<Option<u32>, String>;
+    fn write_dword(&mut self, subkey: &str, name: &str, value: u32) -> Result<(), String>;
+    fn delete_value(&mut self, subkey: &str, name: &str) -> Result<(), String>;
+}
+
+struct HkcuDwordStore;
+
+impl PolicyDwordStore for HkcuDwordStore {
+    fn read_dword(&self, subkey: &str, name: &str) -> Result<Option<u32>, String> {
+        read_hkcu_dword(subkey, name)
+    }
+    fn write_dword(&mut self, subkey: &str, name: &str, value: u32) -> Result<(), String> {
+        write_hkcu_dword(subkey, name, value)
+    }
+    fn delete_value(&mut self, subkey: &str, name: &str) -> Result<(), String> {
+        delete_hkcu_value(subkey, name)
+    }
+}
+
 fn apply_disable_lock_policy_at(paths: PolicyPaths<'_>) -> Result<(), String> {
-    let already_applied = read_hkcu_dword(paths.state_subkey, STATE_APPLIED)? == Some(1);
+    let mut store = HkcuDwordStore;
+    apply_disable_lock_policy_with(&mut store, paths)
+}
+
+fn restore_disable_lock_policy_at(paths: PolicyPaths<'_>) -> Result<bool, String> {
+    let mut store = HkcuDwordStore;
+    restore_disable_lock_policy_with(&mut store, paths)
+}
+
+fn apply_disable_lock_policy_with<S: PolicyDwordStore>(
+    store: &mut S,
+    paths: PolicyPaths<'_>,
+) -> Result<(), String> {
+    let already_applied = store.read_dword(paths.state_subkey, STATE_APPLIED)? == Some(1);
     if !already_applied {
-        let prev = read_hkcu_dword(paths.policy_subkey, POLICY_VALUE_NAME)?;
+        let prev = store.read_dword(paths.policy_subkey, POLICY_VALUE_NAME)?;
         let (prev_existed, prev_value) = match prev {
             Some(val) => (1u32, val),
             None => (0u32, 0u32),
         };
-        write_hkcu_dword(paths.state_subkey, STATE_PREV_EXISTED, prev_existed)?;
-        write_hkcu_dword(paths.state_subkey, STATE_PREV_VALUE, prev_value)?;
-        write_hkcu_dword(paths.state_subkey, STATE_APPLIED, 1)?;
+        store.write_dword(paths.state_subkey, STATE_PREV_EXISTED, prev_existed)?;
+        store.write_dword(paths.state_subkey, STATE_PREV_VALUE, prev_value)?;
+        store.write_dword(paths.state_subkey, STATE_APPLIED, 1)?;
     }
 
-    if let Err(err) = write_hkcu_dword(paths.policy_subkey, POLICY_VALUE_NAME, 1) {
+    if let Err(err) = store.write_dword(paths.policy_subkey, POLICY_VALUE_NAME, 1) {
         if !already_applied {
-            let _ = delete_hkcu_value(paths.state_subkey, STATE_APPLIED);
-            let _ = delete_hkcu_value(paths.state_subkey, STATE_PREV_EXISTED);
-            let _ = delete_hkcu_value(paths.state_subkey, STATE_PREV_VALUE);
+            let _ = store.delete_value(paths.state_subkey, STATE_APPLIED);
+            let _ = store.delete_value(paths.state_subkey, STATE_PREV_EXISTED);
+            let _ = store.delete_value(paths.state_subkey, STATE_PREV_VALUE);
         }
         return Err(err);
     }
@@ -167,21 +206,26 @@ fn apply_disable_lock_policy_at(paths: PolicyPaths<'_>) -> Result<(), String> {
 }
 
 /// 若确实修改并还原了策略则返回 `Ok(true)`；未持有标记时返回 `Ok(false)`。
-fn restore_disable_lock_policy_at(paths: PolicyPaths<'_>) -> Result<bool, String> {
-    let applied = read_hkcu_dword(paths.state_subkey, STATE_APPLIED)?;
+fn restore_disable_lock_policy_with<S: PolicyDwordStore>(
+    store: &mut S,
+    paths: PolicyPaths<'_>,
+) -> Result<bool, String> {
+    let applied = store.read_dword(paths.state_subkey, STATE_APPLIED)?;
     if applied != Some(1) {
         return Ok(false);
     }
-    let prev_existed = read_hkcu_dword(paths.state_subkey, STATE_PREV_EXISTED)? == Some(1);
+    let prev_existed = store.read_dword(paths.state_subkey, STATE_PREV_EXISTED)? == Some(1);
     if prev_existed {
-        let prev_val = read_hkcu_dword(paths.state_subkey, STATE_PREV_VALUE)?.unwrap_or(0);
-        write_hkcu_dword(paths.policy_subkey, POLICY_VALUE_NAME, prev_val)?;
+        let prev_val = store
+            .read_dword(paths.state_subkey, STATE_PREV_VALUE)?
+            .unwrap_or(0);
+        store.write_dword(paths.policy_subkey, POLICY_VALUE_NAME, prev_val)?;
     } else {
-        delete_hkcu_value(paths.policy_subkey, POLICY_VALUE_NAME)?;
+        store.delete_value(paths.policy_subkey, POLICY_VALUE_NAME)?;
     }
-    let _ = delete_hkcu_value(paths.state_subkey, STATE_APPLIED);
-    let _ = delete_hkcu_value(paths.state_subkey, STATE_PREV_EXISTED);
-    let _ = delete_hkcu_value(paths.state_subkey, STATE_PREV_VALUE);
+    let _ = store.delete_value(paths.state_subkey, STATE_APPLIED);
+    let _ = store.delete_value(paths.state_subkey, STATE_PREV_EXISTED);
+    let _ = store.delete_value(paths.state_subkey, STATE_PREV_VALUE);
     Ok(true)
 }
 
@@ -425,39 +469,7 @@ fn any_other_modifier_down() -> bool {
 }
 
 fn send_menu_mask_key() {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: MENU_MASK_VK,
-                    wScan: 0,
-                    dwFlags: 0,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: MENU_MASK_VK,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-    ];
-    unsafe {
-        let _ = SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<INPUT>() as i32,
-        );
-    }
+    send_win_menu_mask_tap();
 }
 
 unsafe extern "system" fn win_l_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
@@ -478,9 +490,17 @@ unsafe extern "system" fn win_l_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
         !injected && info.vkCode == VK_L && (is_os_key_down(VK_LWIN) || is_os_key_down(VK_RWIN));
     let other_mods = !injected && info.vkCode == VK_L && is_down && any_other_modifier_down();
 
+    let now_ms = current_monotonic_ms();
     let action = DETECTOR.with(|cell| {
         let mut detector = cell.get();
-        let act = detector.process(info.vkCode, is_down, injected, os_win_down, other_mods);
+        let act = detector.process(
+            info.vkCode,
+            is_down,
+            injected,
+            os_win_down,
+            other_mods,
+            now_ms,
+        );
         cell.set(detector);
         act
     });
@@ -489,6 +509,7 @@ unsafe extern "system" fn win_l_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
         WinLAction::PassThrough => unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) },
         WinLAction::SwallowOnly => 1,
         WinLAction::SwallowAndLock => {
+            crate::diag::log("win_l_proc SwallowAndLock -> send 0xE8 mask + request lock");
             send_menu_mask_key();
             let hwnd = WATCH_TARGET_HWND.load(Ordering::Acquire) as HWND;
             if !hwnd.is_null() {
@@ -519,66 +540,189 @@ mod tests {
 
         // 单独按 L 不拦截
         assert_eq!(
-            d.process(VK_L, true, false, false, false),
+            d.process(VK_L, true, false, false, false, 100),
             WinLAction::PassThrough
         );
         assert_eq!(
-            d.process(VK_L, false, false, false, false),
+            d.process(VK_L, false, false, false, false, 120),
             WinLAction::PassThrough
         );
 
         // Win + L 触发锁定；连发吞掉不重触发；抬起 L 吞掉
         assert_eq!(
-            d.process(VK_LWIN, true, false, true, false),
+            d.process(VK_LWIN, true, false, true, false, 200),
             WinLAction::PassThrough
         );
         assert_eq!(
-            d.process(VK_L, true, false, true, false),
+            d.process(VK_L, true, false, true, false, 210),
             WinLAction::SwallowAndLock
         );
         assert_eq!(
-            d.process(VK_L, true, false, true, false),
+            d.process(VK_L, true, false, true, false, 250),
             WinLAction::SwallowOnly
         );
         assert_eq!(
-            d.process(VK_L, false, false, true, false),
+            d.process(VK_L, false, false, true, false, 300),
             WinLAction::SwallowOnly
         );
         assert_eq!(
-            d.process(VK_LWIN, false, false, false, false),
+            d.process(VK_LWIN, false, false, false, false, 310),
             WinLAction::PassThrough
         );
 
         // 即使此前见过 RWin/LWin 按下，只要 OS 实时状态未按下 Win（如跨 UAC 丢 KEYUP），普通 L 必须放行
         assert_eq!(
-            d.process(VK_RWIN, true, false, true, false),
+            d.process(VK_RWIN, true, false, true, false, 400),
             WinLAction::PassThrough
         );
         assert_eq!(
-            d.process(VK_L, true, false, false, false),
+            d.process(VK_L, true, false, false, false, 410),
             WinLAction::PassThrough
+        );
+
+        // 若 L 的 KEYUP 丢失（如睡眠/UAC），超过 SWALLOWED_L_TIMEOUT_MS 后自动自愈，下次 Win+L 可立即再次锁定
+        assert_eq!(
+            d.process(VK_L, true, false, true, false, 500),
+            WinLAction::SwallowAndLock
+        );
+        assert_eq!(
+            d.process(VK_L, true, false, true, false, 500 + 200),
+            WinLAction::SwallowOnly
+        );
+        assert_eq!(
+            d.process(VK_L, true, false, true, false, 500 + SWALLOWED_L_TIMEOUT_MS),
+            WinLAction::SwallowAndLock
+        );
+        assert_eq!(
+            d.process(
+                VK_L,
+                false,
+                false,
+                true,
+                false,
+                520 + SWALLOWED_L_TIMEOUT_MS
+            ),
+            WinLAction::SwallowOnly
         );
 
         // 带 Ctrl/Alt/Shift 的 Win+L 放行
         assert_eq!(
-            d.process(VK_L, true, false, true, true),
+            d.process(VK_L, true, false, true, true, 3000),
             WinLAction::PassThrough
         );
         assert_eq!(
-            d.process(VK_L, false, false, true, true),
+            d.process(VK_L, false, false, true, true, 3010),
             WinLAction::PassThrough
         );
 
         // 其他 Win 组合键放行
         assert_eq!(
-            d.process(b'E' as u32, true, false, true, false),
+            d.process(b'E' as u32, true, false, true, false, 3020),
             WinLAction::PassThrough
         );
 
         // AI 注入的 Win+L 放行
         assert_eq!(
-            d.process(VK_L, true, true, true, false),
+            d.process(VK_L, true, true, true, false, 3030),
             WinLAction::PassThrough
+        );
+    }
+
+    #[derive(Default)]
+    struct MemoryDwordStore {
+        entries: std::collections::HashMap<(String, String), u32>,
+    }
+
+    impl PolicyDwordStore for MemoryDwordStore {
+        fn read_dword(&self, subkey: &str, name: &str) -> Result<Option<u32>, String> {
+            Ok(self
+                .entries
+                .get(&(subkey.to_string(), name.to_string()))
+                .copied())
+        }
+        fn write_dword(&mut self, subkey: &str, name: &str, value: u32) -> Result<(), String> {
+            self.entries
+                .insert((subkey.to_string(), name.to_string()), value);
+            Ok(())
+        }
+        fn delete_value(&mut self, subkey: &str, name: &str) -> Result<(), String> {
+            self.entries.remove(&(subkey.to_string(), name.to_string()));
+            Ok(())
+        }
+    }
+
+    fn verify_policy_backup_and_restore_suite<S: PolicyDwordStore>(
+        store: &mut S,
+        paths: PolicyPaths<'_>,
+    ) {
+        // 1. 原本不存在：应用写入 1，恢复后删除；重复应用不覆盖原始备份
+        apply_disable_lock_policy_with(store, paths).unwrap();
+        assert_eq!(
+            store
+                .read_dword(paths.policy_subkey, POLICY_VALUE_NAME)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            store.read_dword(paths.state_subkey, STATE_APPLIED).unwrap(),
+            Some(1)
+        );
+        apply_disable_lock_policy_with(store, paths).unwrap();
+        assert_eq!(
+            store
+                .read_dword(paths.state_subkey, STATE_PREV_EXISTED)
+                .unwrap(),
+            Some(0)
+        );
+        assert!(restore_disable_lock_policy_with(store, paths).unwrap());
+        assert_eq!(
+            store
+                .read_dword(paths.policy_subkey, POLICY_VALUE_NAME)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.read_dword(paths.state_subkey, STATE_APPLIED).unwrap(),
+            None
+        );
+
+        // 2. 原本为 0：恢复后还原为 0
+        store
+            .write_dword(paths.policy_subkey, POLICY_VALUE_NAME, 0)
+            .unwrap();
+        apply_disable_lock_policy_with(store, paths).unwrap();
+        assert_eq!(
+            store
+                .read_dword(paths.policy_subkey, POLICY_VALUE_NAME)
+                .unwrap(),
+            Some(1)
+        );
+        assert!(restore_disable_lock_policy_with(store, paths).unwrap());
+        assert_eq!(
+            store
+                .read_dword(paths.policy_subkey, POLICY_VALUE_NAME)
+                .unwrap(),
+            Some(0)
+        );
+
+        // 3. 外部策略原本为 1：恢复后仍保留 1；无标记时 restore 不触碰外部策略
+        store
+            .write_dword(paths.policy_subkey, POLICY_VALUE_NAME, 1)
+            .unwrap();
+        assert!(!restore_disable_lock_policy_with(store, paths).unwrap());
+        assert_eq!(
+            store
+                .read_dword(paths.policy_subkey, POLICY_VALUE_NAME)
+                .unwrap(),
+            Some(1)
+        );
+        apply_disable_lock_policy_with(store, paths).unwrap();
+        assert!(restore_disable_lock_policy_with(store, paths).unwrap());
+        assert_eq!(
+            store
+                .read_dword(paths.policy_subkey, POLICY_VALUE_NAME)
+                .unwrap(),
+            Some(1)
         );
     }
 
@@ -591,55 +735,19 @@ mod tests {
             policy_subkey: &policy_key,
             state_subkey: &state_key,
         };
+
+        // 先在确定性内存存储上验证全部状态转移（不受受限 CI/沙箱令牌影响）
+        let mut mem_store = MemoryDwordStore::default();
+        verify_policy_backup_and_restore_suite(&mut mem_store, paths);
+
+        // 若当前执行令牌具备 HKCU 写入权限，再在真实注册表上跑完整套验证并清理
         delete_hkcu_tree(&root);
-
-        // 1. 原本不存在：应用写入 1，恢复后删除；重复应用不覆盖原始备份
-        apply_disable_lock_policy_at(paths).unwrap();
-        assert_eq!(
-            read_hkcu_dword(&policy_key, POLICY_VALUE_NAME).unwrap(),
-            Some(1)
-        );
-        assert_eq!(read_hkcu_dword(&state_key, STATE_APPLIED).unwrap(), Some(1));
-        apply_disable_lock_policy_at(paths).unwrap();
-        assert_eq!(
-            read_hkcu_dword(&state_key, STATE_PREV_EXISTED).unwrap(),
-            Some(0)
-        );
-        assert!(restore_disable_lock_policy_at(paths).unwrap());
-        assert_eq!(
-            read_hkcu_dword(&policy_key, POLICY_VALUE_NAME).unwrap(),
-            None
-        );
-        assert_eq!(read_hkcu_dword(&state_key, STATE_APPLIED).unwrap(), None);
-
-        // 2. 原本为 0：恢复后还原为 0
-        write_hkcu_dword(&policy_key, POLICY_VALUE_NAME, 0).unwrap();
-        apply_disable_lock_policy_at(paths).unwrap();
-        assert_eq!(
-            read_hkcu_dword(&policy_key, POLICY_VALUE_NAME).unwrap(),
-            Some(1)
-        );
-        assert!(restore_disable_lock_policy_at(paths).unwrap());
-        assert_eq!(
-            read_hkcu_dword(&policy_key, POLICY_VALUE_NAME).unwrap(),
-            Some(0)
-        );
-
-        // 3. 外部策略原本为 1：恢复后仍保留 1；无标记时 restore 不触碰外部策略
-        write_hkcu_dword(&policy_key, POLICY_VALUE_NAME, 1).unwrap();
-        assert!(!restore_disable_lock_policy_at(paths).unwrap());
-        assert_eq!(
-            read_hkcu_dword(&policy_key, POLICY_VALUE_NAME).unwrap(),
-            Some(1)
-        );
-        apply_disable_lock_policy_at(paths).unwrap();
-        assert!(restore_disable_lock_policy_at(paths).unwrap());
-        assert_eq!(
-            read_hkcu_dword(&policy_key, POLICY_VALUE_NAME).unwrap(),
-            Some(1)
-        );
-
-        delete_hkcu_tree(&root);
+        if write_hkcu_dword(&state_key, "__probe", 1).is_ok() {
+            delete_hkcu_tree(&root);
+            let mut hkcu_store = HkcuDwordStore;
+            verify_policy_backup_and_restore_suite(&mut hkcu_store, paths);
+            delete_hkcu_tree(&root);
+        }
     }
 
     #[test]

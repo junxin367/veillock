@@ -8,6 +8,7 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Services::{
@@ -164,25 +165,120 @@ pub fn build_enable_feature_script() -> &'static str {
      }"
 }
 
-/// 同步设置锁屏期的驱动级组合键拦截（仅当 `MsKeyboardFilter` 服务运行时执行，无黑框）。
+/// 串行 `MsKeyboardFilter` 工作线程状态机（合并过期中间意图，杜绝异步开关乱序竞态）。
+#[derive(Debug, Default)]
+struct FilterWorkerState {
+    pending: Option<(u64, bool)>,
+    next_seq: u64,
+    completed_seq: u64,
+    in_flight: bool,
+}
+
+impl FilterWorkerState {
+    fn enqueue(&mut self, block: bool) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.pending = Some((seq, block));
+        seq
+    }
+
+    fn take_next(&mut self) -> Option<(u64, bool)> {
+        let next = self.pending.take();
+        if next.is_some() {
+            self.in_flight = true;
+        }
+        next
+    }
+
+    fn mark_done(&mut self, seq: u64) {
+        self.completed_seq = seq;
+        self.in_flight = false;
+    }
+}
+
+struct FilterWorker {
+    state: Mutex<FilterWorkerState>,
+    cv: Condvar,
+}
+
+static FILTER_WORKER: OnceLock<FilterWorker> = OnceLock::new();
+static FILTER_WORKER_STARTED: OnceLock<()> = OnceLock::new();
+
+fn get_filter_worker() -> &'static FilterWorker {
+    let worker = FILTER_WORKER.get_or_init(|| FilterWorker {
+        state: Mutex::new(FilterWorkerState::default()),
+        cv: Condvar::new(),
+    });
+    FILTER_WORKER_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("veillock-kbdfilter-worker".to_string())
+            .spawn(move || {
+                loop {
+                    let (seq, block) = {
+                        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = st.take_next() {
+                                break item;
+                            }
+                            st = worker.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let t0 = Instant::now();
+                    let res = run_hidden_powershell(&build_toggle_script(block));
+                    crate::diag::log(&format!(
+                        "kbd_filter worker seq={seq} block={block} ms={} ok={}",
+                        t0.elapsed().as_millis(),
+                        res.is_ok()
+                    ));
+                    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.mark_done(seq);
+                    worker.cv.notify_all();
+                }
+            });
+    });
+    worker
+}
+
+/// 同步设置锁屏期的驱动级组合键拦截（经串行队列等待最新意图执行完成，防止与在途异步任务乱序）。
 pub fn set_system_cad_block_sync(block: bool) -> bool {
     if !query_status().is_ready() {
         return false;
     }
-    run_hidden_powershell(&build_toggle_script(block)).is_ok()
+    let worker = get_filter_worker();
+    let target_seq = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = st.enqueue(block);
+        worker.cv.notify_all();
+        seq
+    };
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    while st.completed_seq < target_seq {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (guard, timeout) = worker
+            .cv
+            .wait_timeout(st, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        st = guard;
+        if timeout.timed_out() && st.completed_seq < target_seq {
+            return false;
+        }
+    }
+    true
 }
 
-/// 异步触发驱动级拦截开启/关闭，避免阻塞 UI 线程或锁屏首帧绘制。
+/// 异步触发驱动级拦截开启/关闭（串行执行且合并中间过期意图，不阻塞解锁与首帧绘制）。
 pub fn set_system_cad_block_async(block: bool) {
     if !query_status().is_ready() {
         return;
     }
-    let script = build_toggle_script(block);
-    let _ = std::thread::Builder::new()
-        .name("veillock-kbdfilter".to_string())
-        .spawn(move || {
-            let _ = run_hidden_powershell(&script);
-        });
+    let worker = get_filter_worker();
+    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.enqueue(block);
+    worker.cv.notify_all();
 }
 
 /// 一键开启 Windows 键盘筛选器组件后的生效结果。
@@ -219,7 +315,7 @@ pub fn request_system_restart() -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = crate::win_util::decode_process_output(&output.stderr);
         if stderr.is_empty() {
             Err(format!("发起重启失败（退出码 {:?}）", output.status.code()))
         } else {
@@ -229,6 +325,9 @@ pub fn request_system_restart() -> Result<(), String> {
 }
 
 fn run_hidden_powershell(script: &str) -> Result<(), String> {
+    let utf8_script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+    );
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -238,7 +337,7 @@ fn run_hidden_powershell(script: &str) -> Result<(), String> {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            script,
+            &utf8_script,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -247,11 +346,13 @@ fn run_hidden_powershell(script: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
+        let stderr = crate::win_util::decode_process_output(&output.stderr);
+        let stdout = crate::win_util::decode_process_output(&output.stdout);
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        if detail.is_empty() {
             Err(format!("执行失败（退出码 {:?}）", output.status.code()))
         } else {
-            Err(stderr)
+            Err(detail)
         }
     }
 }
@@ -326,5 +427,23 @@ mod tests {
     #[test]
     fn restart_command_requests_immediate_reboot() {
         assert_eq!(restart_command_args(), &["/r", "/t", "0"]);
+    }
+
+    #[test]
+    fn filter_worker_state_coalesces_stale_intents_and_tracks_completion() {
+        let mut st = FilterWorkerState::default();
+        let s1 = st.enqueue(true);
+        let s2 = st.enqueue(false);
+        let s3 = st.enqueue(true);
+        assert!(s1 < s2 && s2 < s3);
+
+        // 仅保留最新意图 (s3, true)，不会按旧顺序反复执行过期任务
+        assert_eq!(st.take_next(), Some((s3, true)));
+        assert!(st.in_flight);
+        assert_eq!(st.take_next(), None);
+
+        st.mark_done(s3);
+        assert!(!st.in_flight);
+        assert_eq!(st.completed_seq, s3);
     }
 }

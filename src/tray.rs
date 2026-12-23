@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
@@ -17,19 +18,28 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IsWindowVisible, MF_CHECKED, MF_DEFAULT,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TrackPopupMenu, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WNDCLASSEXW,
+    DispatchMessageW, GetCursorPos, GetMessageW, IsWindowVisible, KillTimer, MF_CHECKED,
+    MF_DEFAULT, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::config::{AppConfig, AppTheme, LockBackground, save_config};
+use crate::display_session::{
+    ForegroundLockTimeoutGuard, VirtualDisplaySession, active_mtt_vdd_device_names,
+    capture_pre_lock_foreground_window, cleanup_legacy_dwm_mode_change_policy,
+    current_primary_physical_device_name, enforce_unlocked_warm_vdd_guard, ensure_vdd_warm_parked,
+    flush_pending_client_animation_restore, has_any_active_physical_monitor,
+    is_warm_vdd_guard_needed, prepare_vdd_for_warm_park, recover_display_if_needed,
+    refresh_warm_vdd_after_display_change, restore_saved_foreground_if_valid, teardown_warm_vdd,
+};
 use crate::input_hook::{
     InputHookGuard, RawKeyboardGuard, current_monotonic_ms, is_key_physically_down,
-    last_ll_keyboard_event_ms, parse_raw_keyboard_event, read_toggle_key_states,
-    release_held_modifiers, should_reinstall_hook_after_raw_input,
+    last_ll_keyboard_event_ms, ll_keyboard_keydown_seq, parse_raw_keyboard_event,
+    read_toggle_key_states, release_held_modifiers, should_reinstall_hook_on_raw_keydown,
 };
 use crate::keyboard_filter::{
     EnableFeatureOutcome, KeyboardFilterStatus, enable_windows_keyboard_filter_feature,
@@ -41,25 +51,33 @@ use crate::messages::{
     UI_ACTION_CHANGE_PASSWORD, UI_ACTION_CHECK_UPDATE, UI_ACTION_EXIT, UI_ACTION_LOCK_NOW,
     UI_ACTION_OPEN_REPO, UI_ACTION_SELECT_BACKGROUND, UI_ACTION_SELECT_THEME, UI_ACTION_SELF_TEST,
     UI_ACTION_TOGGLE_AUTOSTART, UI_ACTION_TOGGLE_CAD_BLOCK, UI_ACTION_TOGGLE_FOLLOW_SYSTEM_THEME,
-    UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_DISPLAY_CHANGE,
-    WM_APP_KBD_FILTER_ENABLE_DONE, WM_APP_LOCK_TICK, WM_APP_PHYS_KEY, WM_APP_PHYS_MOUSE_BLOCKED,
-    WM_APP_REQUEST_LOCK, WM_APP_SHELL_FLYOUT_CHECK, WM_APP_TRAY_ICON, WM_APP_UI_ACTION,
-    WM_APP_UPDATE_CHECK_DONE, WM_APP_UPDATE_DOWNLOAD_DONE, WM_APP_VERIFY_RESULT,
+    UI_ACTION_TOGGLE_KEEP_AWAKE, UI_ACTION_TOGGLE_VIRTUAL_DISPLAY_MODE,
+    UI_ACTION_TOGGLE_WIN_L_TAKEOVER, WM_APP_DISPLAY_CHANGE, WM_APP_KBD_FILTER_ENABLE_DONE,
+    WM_APP_LOCK_TICK, WM_APP_PHYS_KEY, WM_APP_PHYS_MOUSE_BLOCKED, WM_APP_REQUEST_LOCK,
+    WM_APP_SHELL_FLYOUT_CHECK, WM_APP_TRAY_ICON, WM_APP_UI_ACTION, WM_APP_UPDATE_CHECK_DONE,
+    WM_APP_UPDATE_DOWNLOAD_DONE, WM_APP_VDD_INSTALL_DONE, WM_APP_VDD_MIGRATE_WINDOWS,
+    WM_APP_VDD_WARM_SYNC, WM_APP_VERIFY_RESULT,
 };
-use crate::overlay::PrivacyOverlay;
+use crate::overlay::{
+    PrivacyOverlay, clear_backdrop_cache, prewarm_backdrops_for_current_monitors,
+    set_flyout_check_enabled,
+};
 use crate::password_dialog::prompt_change_password;
 use crate::self_test::run_live_capture_and_clickthrough_self_test;
 use crate::shell_flyout::{
     FlyoutDismissState, ShellFlyoutGuard, clear_pending_flyout_check,
-    dismiss_open_shell_flyouts_guarded, dismiss_open_shell_flyouts_on_lock_entry,
+    dismiss_open_shell_flyouts_guarded_with_target,
+    dismiss_open_shell_flyouts_on_lock_entry_with_target,
 };
 use crate::theme::resolve_effective_theme;
+use crate::uiaccess::{allow_uipi_messages, has_uiaccess_token};
 use crate::unlock_state::{KeyProcessOutcome, KeySource, UnlockState};
 use crate::updater::{
     DownloadedInstaller, PROJECT_REPO_URL, RELEASES_PAGE_URL, UpdateCheckOutcome,
     check_latest_release, download_release_installer, launch_installer_for_upgrade,
     open_release_page, summarize_release_notes,
 };
+use crate::virtual_display::{MTT_VDD_VERSION, install_mtt_vdd_driver, query_mtt_vdd_status};
 use crate::win_l_takeover::{
     WinLHookGuard, apply_disable_lock_policy, restore_disable_lock_policy,
 };
@@ -73,6 +91,57 @@ pub const SHOW_MAIN_WINDOW_MSG_NAME: &str = "VeilLock_ShowMainWindow_v1";
 const TRAY_CLASS_NAME: &str = "VeilLock_TrayHostClass";
 const TRAY_ICON_ID: u32 = 1;
 const LOCK_HOTKEY_ID: i32 = 1;
+const WARM_VDD_GUARD_TIMER_ID: usize = 201;
+const WARM_VDD_GUARD_INTERVAL_MS: u32 = 150;
+
+fn spawn_backdrop_prewarm(background: LockBackground) {
+    let _ = std::thread::Builder::new()
+        .name("veillock-bg-prewarm".to_string())
+        .spawn(move || {
+            prewarm_backdrops_for_current_monitors(background);
+        });
+}
+
+#[allow(dead_code)]
+fn spawn_vdd_warm_prepare(hwnd: HWND) {
+    let hwnd_raw = hwnd as isize;
+    let _ = std::thread::Builder::new()
+        .name("veillock-vdd-warm".to_string())
+        .spawn(move || {
+            let ready = prepare_vdd_for_warm_park();
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd_raw as HWND,
+                    WM_APP_VDD_WARM_SYNC,
+                    usize::from(ready),
+                    0,
+                );
+            }
+        });
+}
+
+fn spawn_vdd_driver_install(hwnd: HWND, silent_auto: bool) {
+    let hwnd_raw = hwnd as isize;
+    let _ = std::thread::Builder::new()
+        .name("veillock-vdd-install".to_string())
+        .spawn(move || {
+            let res = install_mtt_vdd_driver();
+            let boxed_ptr = Box::into_raw(Box::new(res));
+            let posted = unsafe {
+                PostMessageW(
+                    hwnd_raw as HWND,
+                    WM_APP_VDD_INSTALL_DONE,
+                    usize::from(silent_auto),
+                    boxed_ptr as LPARAM,
+                )
+            };
+            if posted == 0 {
+                unsafe {
+                    drop(Box::from_raw(boxed_ptr));
+                }
+            }
+        });
+}
 
 const MENU_OPEN_MAIN: usize = 3000;
 const MENU_LOCK_NOW: usize = 3001;
@@ -101,16 +170,25 @@ struct AppRuntime {
     shutting_down: bool,
     locked: bool,
     main_window: Option<MainControlWindow>,
+    virtual_display_session: Option<VirtualDisplaySession>,
     overlay: Option<PrivacyOverlay>,
     hook: Option<InputHookGuard>,
     raw_keyboard: Option<RawKeyboardGuard>,
     flyout_guard: Option<ShellFlyoutGuard>,
+    fg_lock_guard: Option<ForegroundLockTimeoutGuard>,
     flyout_dismiss_state: FlyoutDismissState,
     last_hook_reinstall_ms: u64,
+    last_seen_ll_keydown_seq: u64,
+    pre_lock_foreground: Option<(isize, u32)>,
     unlock_state: UnlockState,
     verify_seq: usize,
     verify_in_flight: bool,
     kbd_filter_enabling: bool,
+    vdd_installing: bool,
+    vdd_driver_ready: bool,
+    warm_guard_timer_active: bool,
+    warm_guard_tick: u32,
+    last_tray_tip: &'static str,
     update_busy: bool,
     dialog_open: bool,
     menu_open: bool,
@@ -123,6 +201,55 @@ thread_local! {
 impl AppRuntime {
     fn is_win_l_takeover_active(&self) -> bool {
         self.win_l_policy_active && (self.win_l_hook.is_some() || self.locked)
+    }
+
+    fn set_warm_guard_timer(&mut self, active: bool) {
+        if active == self.warm_guard_timer_active {
+            return;
+        }
+        if active {
+            let id = unsafe {
+                SetTimer(
+                    self.hwnd,
+                    WARM_VDD_GUARD_TIMER_ID,
+                    WARM_VDD_GUARD_INTERVAL_MS,
+                    None,
+                )
+            };
+            self.warm_guard_timer_active = id != 0;
+            self.warm_guard_tick = 0;
+        } else {
+            unsafe {
+                let _ = KillTimer(self.hwnd, WARM_VDD_GUARD_TIMER_ID);
+            }
+            self.warm_guard_timer_active = false;
+        }
+    }
+
+    fn sync_warm_vdd_guard_timer(&mut self) {
+        let should_run = !self.locked
+            && !self.shutting_down
+            && self.config.virtual_display_mode_enabled
+            && is_warm_vdd_guard_needed();
+        self.set_warm_guard_timer(should_run);
+    }
+
+    /// 当「虚拟屏扩展模式」启用时：仅静默确保 `MttVDD` 驱动就绪（用于无物理屏断电/无头场景兜底），
+    /// 有物理屏时绝不主动调用 `SetDisplayConfig` 挂载虚拟屏，彻底根除安装/启动/锁屏/解锁的收缩动画与黑屏。
+    fn schedule_warm_vdd_or_auto_install(&mut self) {
+        if self.locked || self.shutting_down || !self.config.virtual_display_mode_enabled {
+            return;
+        }
+        self.vdd_driver_ready = query_mtt_vdd_status().is_installed();
+        if !self.vdd_driver_ready && !self.vdd_installing {
+            self.vdd_installing = true;
+            self.sync_main_window();
+            self.show_tray_balloon(
+                "正在自动配置虚拟屏驱动",
+                "虚拟屏扩展模式已默认开启，正在后台自动部署 MttVDD 驱动；如不使用可在安全设置中关闭。",
+            );
+            spawn_vdd_driver_install(self.hwnd, true);
+        }
     }
 
     fn main_window_snapshot(&self) -> MainWindowSnapshot {
@@ -138,6 +265,9 @@ impl AppRuntime {
             hotkey_registered: self.hotkey_registered,
             win_l_takeover_enabled: self.config.win_l_takeover_enabled,
             win_l_takeover_active: self.is_win_l_takeover_active(),
+            virtual_display_mode_enabled: self.config.virtual_display_mode_enabled,
+            virtual_display_driver_ready: self.vdd_driver_ready,
+            vdd_installing: self.vdd_installing,
         }
     }
 
@@ -164,6 +294,10 @@ impl AppRuntime {
     }
 
     fn register_lock_hotkey(&mut self) {
+        self.register_lock_hotkey_inner(true);
+    }
+
+    fn register_lock_hotkey_inner(&mut self, sync_ui: bool) {
         if self.hotkey_registered || !query_status().is_ready() {
             return;
         }
@@ -176,7 +310,9 @@ impl AppRuntime {
             )
         };
         self.hotkey_registered = ok != 0;
-        self.sync_main_window();
+        if sync_ui {
+            self.sync_main_window();
+        }
     }
 
     fn unregister_lock_hotkey(&mut self) {
@@ -239,13 +375,31 @@ impl AppRuntime {
         res
     }
 
+    fn background_install_busy_reason(&self) -> Option<&'static str> {
+        if self.vdd_installing {
+            Some("正在下载并安装 MttVDD 虚拟显示器驱动，请等待安装完成后再执行此操作。")
+        } else if self.kbd_filter_enabling {
+            Some("正在开启系统按键防护组件，请等待配置完成后再执行此操作。")
+        } else {
+            None
+        }
+    }
+
     fn shutdown_cleanup(&mut self) {
         self.shutting_down = true;
+        self.set_warm_guard_timer(false);
         self.exit_lock();
+        teardown_warm_vdd(false);
+        cleanup_legacy_dwm_mode_change_policy();
+        flush_pending_client_animation_restore();
+        let _ = set_system_cad_block_sync(false);
+        clear_backdrop_cache();
         self.main_window = None;
         self.unregister_lock_hotkey();
         let _ = self.deactivate_win_l_takeover();
         self.remove_tray_icon();
+        crate::diag::log("shutdown_cleanup COMPLETE");
+        crate::diag::flush();
     }
 
     fn tray_tooltip_text(&self) -> &'static str {
@@ -256,10 +410,15 @@ impl AppRuntime {
         }
     }
 
-    fn update_tray_tip(&self) {
+    fn update_tray_tip(&mut self) {
+        let tip = self.tray_tooltip_text();
+        if self.last_tray_tip == tip {
+            return;
+        }
+        self.last_tray_tip = tip;
         let mut nid = build_tray_nid(self.hwnd);
         nid.uFlags = NIF_TIP;
-        copy_wide_trunc(&mut nid.szTip, self.tray_tooltip_text());
+        copy_wide_trunc(&mut nid.szTip, tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -319,9 +478,21 @@ impl AppRuntime {
             ));
         }
 
-        // 进入锁屏前先隐藏主控窗口，并立即收起已打开的开始菜单、日历/通知中心等高权限系统弹层
+        let t_lock = Instant::now();
+        // 在隐藏主控窗口前先快照用户当前最前端业务窗口
+        let pre_lock_fg = capture_pre_lock_foreground_window();
+        let physical_present = has_any_active_physical_monitor();
+        let use_headless_vdd = self.config.virtual_display_mode_enabled && !physical_present;
+        let uiaccess_ready = has_uiaccess_token();
+        crate::diag::log(&format!(
+            "enter_lock START trigger_vk={trigger_vk:?} vdd_mode={} phys_present={physical_present} headless_vdd={use_headless_vdd} uiaccess={uiaccess_ready} bg={:?} pre_fg={pre_lock_fg:?}",
+            self.config.virtual_display_mode_enabled, self.config.lock_background
+        ));
+        self.set_warm_guard_timer(false);
         self.hide_main_window();
-        dismiss_open_shell_flyouts_on_lock_entry();
+        if !uiaccess_ready && !use_headless_vdd {
+            dismiss_open_shell_flyouts_on_lock_entry_with_target(pre_lock_fg);
+        }
 
         let now = Instant::now();
         let (caps, num) = read_toggle_key_states();
@@ -337,48 +508,130 @@ impl AppRuntime {
             set_keep_awake(true);
         }
 
-        let initial_view = self
-            .unlock_state
-            .view_model(now, self.config.lock_background);
-        let overlay = match PrivacyOverlay::show(self.hwnd, initial_view) {
-            Ok(ov) => ov,
-            Err(err) => {
-                set_keep_awake(false);
-                self.register_lock_hotkey();
-                let _ = self.sync_win_l_takeover();
-                return Err(("无法启动隐私锁定", err));
-            }
-        };
-
-        release_held_modifiers(trigger_vk);
-
-        let hook = match InputHookGuard::install(self.hwnd) {
+        // 先挂载独立高优先级键鼠钩子（快照当前已物理按下的修饰键以便放行配对 KEYUP），
+        // 再注入释放修饰键，杜绝中间竞态漏键或物理 KEYUP 被吞导致 Win 键卡滞
+        let hook = match InputHookGuard::install(self.hwnd, true) {
             Ok(h) => h,
             Err(err) => {
-                drop(overlay);
                 set_keep_awake(false);
                 self.register_lock_hotkey();
                 let _ = self.sync_win_l_takeover();
+                self.sync_warm_vdd_guard_timer();
                 return Err(("无法锁定物理键鼠", err));
             }
         };
+        release_held_modifiers(trigger_vk);
 
         let raw_keyboard = RawKeyboardGuard::register(self.hwnd).ok();
-        let flyout_guard = ShellFlyoutGuard::install(self.hwnd).ok();
-        // 再次收起释放修饰键或钩子安装瞬间的竞态系统弹层（如 Win+L 后弹出的开始菜单）
-        dismiss_open_shell_flyouts_on_lock_entry();
+
+        let initial_view = self
+            .unlock_state
+            .view_model(now, self.config.lock_background);
+        let (virtual_display_session, overlay) = if use_headless_vdd {
+            // 仅当全部物理显示器断电/拔除（无头模式）时才挂载 MttVDD 虚拟主屏承接桌面渲染
+            set_flyout_check_enabled(false);
+            let initial_excluded = active_mtt_vdd_device_names();
+            let initial_primary_phys = current_primary_physical_device_name();
+            let mut ov_opt = PrivacyOverlay::show_for_device_filter(
+                self.hwnd,
+                initial_view.clone(),
+                &initial_excluded,
+                initial_primary_phys.as_deref(),
+            )
+            .ok();
+            let notify_view = initial_view.clone();
+            let session = match VirtualDisplaySession::enter_with_notify(
+                pre_lock_fg,
+                |virt_dev, pref_primary| {
+                    if let Some(ov) = ov_opt.as_mut() {
+                        ov.update_excluded_devices(&[virt_dev.to_string()]);
+                        ov.update_preferred_primary_device(pref_primary);
+                        ov.sync_monitors_and_topmost(notify_view.clone());
+                    }
+                },
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    drop(ov_opt);
+                    set_flyout_check_enabled(true);
+                    drop(raw_keyboard);
+                    drop(hook);
+                    set_keep_awake(false);
+                    self.register_lock_hotkey();
+                    let _ = self.sync_win_l_takeover();
+                    self.sync_warm_vdd_guard_timer();
+                    return Err(("无法启动无头虚拟屏模式", err));
+                }
+            };
+            if let Some(ov) = ov_opt.as_mut() {
+                ov.update_excluded_devices(std::slice::from_ref(&session.virtual_device_name));
+                ov.update_preferred_primary_device(session.preferred_clock_device.as_deref());
+                ov.sync_monitors_and_topmost(initial_view);
+            }
+            (Some(session), ov_opt)
+        } else {
+            // 有物理显示器在线：直接以 ZBID_UIACCESS(2) + WDA_EXCLUDEFROMCAPTURE 覆盖全部物理屏（0 切屏、0 黑屏、0 收缩、0 窗口位移）
+            let excluded = active_mtt_vdd_device_names();
+            let ov = match PrivacyOverlay::show_for_device_filter(
+                self.hwnd,
+                initial_view,
+                &excluded,
+                None,
+            ) {
+                Ok(ov) => ov,
+                Err(err) => {
+                    drop(raw_keyboard);
+                    drop(hook);
+                    set_keep_awake(false);
+                    self.register_lock_hotkey();
+                    let _ = self.sync_win_l_takeover();
+                    self.sync_warm_vdd_guard_timer();
+                    return Err(("无法启动隐私锁定", err));
+                }
+            };
+            set_flyout_check_enabled(!ov.all_in_uiaccess_band());
+            (None, Some(ov))
+        };
+
+        let in_uiaccess_band = overlay
+            .as_ref()
+            .is_some_and(PrivacyOverlay::all_in_uiaccess_band);
+        // 遮罩位于 ZBID_UIACCESS(2) 最高段时已物理压住开始菜单/通知中心，不挂载运行期自动收起钩子，
+        // 确保远程操控点击开始菜单、搜索栏、托盘或通知中心绝不会被自动收回；仅非提权回退至 ZBID_DESKTOP(1) 时启用兜底收起。
+        let flyout_guard = if virtual_display_session.is_none() && !in_uiaccess_band {
+            let guard = ShellFlyoutGuard::install(self.hwnd).ok();
+            dismiss_open_shell_flyouts_on_lock_entry_with_target(pre_lock_fg);
+            guard
+        } else {
+            None
+        };
+        let fg_lock_guard = Some(ForegroundLockTimeoutGuard::enter_zero_timeout());
 
         // 防护就绪后锁屏期间始终激活内核级 Ctrl+Alt+Del / Win+L / Shift+Ctrl+Esc 拦截
         set_system_cad_block_async(true);
 
-        self.overlay = Some(overlay);
+        let has_vdd_session = virtual_display_session.is_some();
+        self.virtual_display_session = virtual_display_session;
+        self.overlay = overlay;
         self.hook = Some(hook);
         self.raw_keyboard = raw_keyboard;
         self.flyout_guard = flyout_guard;
+        self.fg_lock_guard = fg_lock_guard;
         self.flyout_dismiss_state = FlyoutDismissState::default();
-        self.last_hook_reinstall_ms = 0;
+        self.last_hook_reinstall_ms = current_monotonic_ms();
+        self.last_seen_ll_keydown_seq = ll_keyboard_keydown_seq();
+        self.pre_lock_foreground = pre_lock_fg;
         self.locked = true;
         self.verify_in_flight = false;
+        if has_vdd_session {
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_APP_VDD_MIGRATE_WINDOWS, 0, 0);
+            }
+        }
+        crate::diag::log(&format!(
+            "enter_lock COMPLETE uiaccess_band={in_uiaccess_band} vdd_session={has_vdd_session} total_ms={}",
+            t_lock.elapsed().as_millis()
+        ));
         Ok(())
     }
 
@@ -386,46 +639,135 @@ impl AppRuntime {
         if !self.locked {
             return;
         }
+        let t_unlock = Instant::now();
+        crate::diag::log("exit_lock START");
         self.locked = false;
         self.verify_in_flight = false;
         self.verify_seq = self.verify_seq.wrapping_add(1);
-        let _ = set_system_cad_block_sync(false);
+        let saved_fg = self.pre_lock_foreground.take();
+        set_flyout_check_enabled(false);
+        // 正常解锁改走串行后台解除，避免同步 PowerShell CIM 阻塞解锁画面 0.5~2s
+        set_system_cad_block_async(false);
+        self.fg_lock_guard = None;
         self.flyout_guard = None;
         self.flyout_dismiss_state = FlyoutDismissState::default();
         self.raw_keyboard = None;
         self.hook = None;
         self.last_hook_reinstall_ms = 0;
-        self.overlay = None;
+        // 解锁卸钩后立即清理可能残留按下态的系统修饰键（Win/Ctrl/Alt/Shift），避免解锁后按 D/M 误触最小化或快捷键错乱
+        release_held_modifiers(None);
+        if let Some(mut session) = self.virtual_display_session.take() {
+            // 若曾进入无头虚拟屏会话，保持遮罩覆盖直到拓扑/窗口恢复与 DwmFlush 完成，绝不提前暴露半成品桌面
+            if self.shutting_down {
+                session.restore_sync();
+            } else {
+                session.restore(false);
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
+            self.overlay = None;
+        } else {
+            // 零切屏主路径：底层业务窗口位置、大小、Z 序与焦点全程未动，销毁遮罩瞬间即 100% 呈现锁屏前原貌
+            self.overlay = None;
+            if !self.shutting_down {
+                restore_saved_foreground_if_valid(saved_fg);
+            }
+        }
         self.unlock_state.clear_on_unlock();
         set_keep_awake(false);
-        self.register_lock_hotkey();
+        self.register_lock_hotkey_inner(false);
         if !self.shutting_down {
             let _ = self.sync_win_l_takeover();
+            self.sync_warm_vdd_guard_timer();
+        } else {
+            self.sync_main_window();
         }
+        crate::diag::log(&format!(
+            "exit_lock COMPLETE total_ms={}",
+            t_unlock.elapsed().as_millis()
+        ));
     }
 
     fn maybe_self_heal_low_level_hook(&mut self) {
+        let cur_ll_seq = ll_keyboard_keydown_seq();
         let now_ms = current_monotonic_ms();
-        if !should_reinstall_hook_after_raw_input(
+        let last_ll_ms = last_ll_keyboard_event_ms();
+        if !should_reinstall_hook_on_raw_keydown(
+            cur_ll_seq,
+            self.last_seen_ll_keydown_seq,
             now_ms,
-            last_ll_keyboard_event_ms(),
+            last_ll_ms,
             self.last_hook_reinstall_ms,
         ) {
+            self.last_seen_ll_keydown_seq = cur_ll_seq;
             return;
         }
         self.last_hook_reinstall_ms = now_ms;
-        self.hook = None;
-        if let Ok(rebuilt) = InputHookGuard::install(self.hwnd) {
-            self.hook = Some(rebuilt);
+        crate::diag::log(&format!(
+            "tray self-heal low-level hook seq={cur_ll_seq} now_ms={now_ms} last_ll_ms={last_ll_ms}"
+        ));
+        let old_guard = self.hook.take();
+        match InputHookGuard::reinstall_inheriting(self.hwnd, old_guard) {
+            Ok(rebuilt) => {
+                self.hook = Some(rebuilt);
+                self.last_seen_ll_keydown_seq = ll_keyboard_keydown_seq();
+            }
+            Err(err) => {
+                crate::diag::log(&format!("tray self-heal low-level hook FAILED: {err}"));
+            }
         }
+    }
+
+    fn handle_power_resume(&mut self, event: usize) {
+        crate::diag::log(&format!(
+            "WM_POWERBROADCAST resume event=0x{event:X} locked={}",
+            self.locked
+        ));
+        if !self.locked {
+            if self.config.win_l_takeover_enabled {
+                let _ = self.sync_win_l_takeover();
+            }
+            if self.config.virtual_display_mode_enabled {
+                self.schedule_warm_vdd_or_auto_install();
+            }
+            return;
+        }
+        if self.config.keep_awake_while_locked {
+            set_keep_awake(true);
+        }
+        let now_ms = current_monotonic_ms();
+        if now_ms.saturating_sub(self.last_hook_reinstall_ms) >= 1_000 {
+            self.last_hook_reinstall_ms = now_ms;
+            let old_guard = self.hook.take();
+            match InputHookGuard::reinstall_inheriting(self.hwnd, old_guard) {
+                Ok(rebuilt) => {
+                    self.hook = Some(rebuilt);
+                    self.last_seen_ll_keydown_seq = ll_keyboard_keydown_seq();
+                }
+                Err(err) => {
+                    crate::diag::log(&format!(
+                        "power resume reinstall low-level hook FAILED: {err}"
+                    ));
+                }
+            }
+        }
+        self.handle_display_change();
     }
 
     fn handle_physical_key(&mut self, vk: u32, is_down: bool, source: KeySource) {
         if !self.locked {
             return;
         }
-        if source == KeySource::RawInput && is_down {
-            self.maybe_self_heal_low_level_hook();
+        if is_down {
+            match source {
+                KeySource::LowLevelHook => {
+                    self.last_seen_ll_keydown_seq = ll_keyboard_keydown_seq();
+                }
+                KeySource::RawInput => {
+                    self.maybe_self_heal_low_level_hook();
+                }
+            }
         }
         let now = Instant::now();
         if self.verify_in_flight {
@@ -453,6 +795,9 @@ impl AppRuntime {
         if !self.locked {
             return;
         }
+        if let Some(session) = self.virtual_display_session.as_mut() {
+            session.enforce_cursor_and_taskbars();
+        }
         let now = Instant::now();
         let elevated_warning = is_foreground_window_elevated();
         if self.unlock_state.tick(now, elevated_warning) {
@@ -461,14 +806,22 @@ impl AppRuntime {
     }
 
     fn handle_display_change(&mut self) {
+        crate::diag::log(&format!("WM_APP_DISPLAY_CHANGE locked={}", self.locked));
         if !self.locked {
             return;
         }
+        let renamed_vdd = self
+            .virtual_display_session
+            .as_mut()
+            .and_then(|session| session.refresh_after_display_change());
         let now = Instant::now();
         let view = self
             .unlock_state
             .view_model(now, self.config.lock_background);
         if let Some(overlay) = self.overlay.as_mut() {
+            if let Some(new_name) = renamed_vdd {
+                overlay.update_excluded_devices(&[new_name]);
+            }
             overlay.sync_monitors_and_topmost(view);
         }
     }
@@ -488,11 +841,20 @@ impl AppRuntime {
 
     fn handle_shell_flyout_check(&mut self) {
         clear_pending_flyout_check();
-        if !self.locked {
+        if !self.locked || self.virtual_display_session.is_some() {
             return;
         }
-        if dismiss_open_shell_flyouts_guarded(&mut self.flyout_dismiss_state)
-            && let Some(overlay) = self.overlay.as_ref()
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(PrivacyOverlay::all_in_uiaccess_band)
+        {
+            return;
+        }
+        if dismiss_open_shell_flyouts_guarded_with_target(
+            &mut self.flyout_dismiss_state,
+            self.pre_lock_foreground,
+        ) && let Some(overlay) = self.overlay.as_ref()
         {
             overlay.ensure_topmost();
         }
@@ -594,14 +956,14 @@ pub fn run_tray_app(
     }
 
     let taskbar_msg_name = to_wide("TaskbarCreated");
-    TASKBAR_CREATED_MSG.store(
-        unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) },
-        Ordering::Release,
-    );
+    let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+    TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Release);
     let show_main_msg_name = to_wide(SHOW_MAIN_WINDOW_MSG_NAME);
-    SHOW_MAIN_MSG.store(
-        unsafe { RegisterWindowMessageW(show_main_msg_name.as_ptr()) },
-        Ordering::Release,
+    let show_main_msg = unsafe { RegisterWindowMessageW(show_main_msg_name.as_ptr()) };
+    SHOW_MAIN_MSG.store(show_main_msg, Ordering::Release);
+    allow_uipi_messages(
+        hwnd,
+        &[taskbar_msg, show_main_msg, WM_APP_TRAY_ICON, WM_COMMAND],
     );
 
     let mut runtime = AppRuntime {
@@ -615,21 +977,36 @@ pub fn run_tray_app(
         shutting_down: false,
         locked: false,
         main_window: None,
+        virtual_display_session: None,
         overlay: None,
         hook: None,
         raw_keyboard: None,
         flyout_guard: None,
+        fg_lock_guard: None,
         flyout_dismiss_state: FlyoutDismissState::default(),
         last_hook_reinstall_ms: 0,
+        last_seen_ll_keydown_seq: 0,
+        pre_lock_foreground: None,
         unlock_state: UnlockState::new(),
         verify_seq: 0,
         verify_in_flight: false,
         kbd_filter_enabling: false,
+        vdd_installing: false,
+        vdd_driver_ready: query_mtt_vdd_status().is_installed(),
+        warm_guard_timer_active: false,
+        warm_guard_tick: 0,
+        last_tray_tip: "",
         update_busy: false,
         dialog_open: false,
         menu_open: false,
     };
 
+    // 启动自检：清理旧版遗留的 DWM 注册表项、恢复崩溃快照，并卸载旧版可能残留的闲置热备虚拟屏（平时保持纯物理拓扑 0 切屏）
+    cleanup_legacy_dwm_mode_change_policy();
+    let recovery_notice = recover_display_if_needed();
+    if has_any_active_physical_monitor() {
+        teardown_warm_vdd(true);
+    }
     // 启动自动检测：若系统按键防护组件已安装但服务尚未启动，先自动尝试拉起一次
     if query_status() == KeyboardFilterStatus::InstalledStopped {
         let _ = try_start_service();
@@ -645,7 +1022,20 @@ pub fn run_tray_app(
         main_win.show_and_focus();
     }
     runtime.main_window = Some(main_win);
+    runtime.last_tray_tip = runtime.tray_tooltip_text();
     runtime.add_tray_icon(None);
+    spawn_backdrop_prewarm(runtime.config.lock_background);
+    if runtime.config.virtual_display_mode_enabled {
+        runtime.schedule_warm_vdd_or_auto_install();
+    }
+    match recovery_notice {
+        Ok(true) => runtime.show_tray_balloon(
+            "已自动恢复显示配置",
+            "检测到上次异常退出前的显示快照，已恢复原有物理显示器布局。",
+        ),
+        Err(err) => tray_error_box(hwnd, "显示拓扑自动恢复异常", &err),
+        Ok(false) => {}
+    }
     if let Some(err) = win_l_startup_err {
         tray_error_box(
             hwnd,
@@ -738,6 +1128,50 @@ unsafe extern "system" fn tray_wnd_proc(
             handle_kbd_filter_enable_done(hwnd, l_param);
             0
         }
+        WM_APP_VDD_INSTALL_DONE => {
+            handle_vdd_install_done(hwnd, w_param != 0, l_param);
+            0
+        }
+        WM_APP_VDD_WARM_SYNC => {
+            if w_param != 0 {
+                let should_park = APP.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|rt| {
+                            !rt.locked
+                                && !rt.shutting_down
+                                && rt.config.virtual_display_mode_enabled
+                        })
+                        .unwrap_or(false)
+                });
+                if should_park {
+                    if let Err(err) = ensure_vdd_warm_parked() {
+                        crate::diag::log(&format!("ensure_vdd_warm_parked FAILED: {err}"));
+                    }
+                    APP.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut()
+                            && let Some(rt) = guard.as_mut()
+                        {
+                            rt.vdd_driver_ready = query_mtt_vdd_status().is_installed();
+                            rt.sync_warm_vdd_guard_timer();
+                            rt.sync_main_window();
+                        }
+                    });
+                }
+            }
+            0
+        }
+        WM_APP_VDD_MIGRATE_WINDOWS => {
+            APP.with(|slot| {
+                if let Some(rt) = slot.borrow().as_ref()
+                    && rt.locked
+                    && let Some(session) = rt.virtual_display_session.as_ref()
+                {
+                    session.migrate_windows_now();
+                }
+            });
+            0
+        }
         WM_APP_UPDATE_CHECK_DONE => {
             handle_update_check_done(hwnd, l_param);
             0
@@ -788,13 +1222,71 @@ unsafe extern "system" fn tray_wnd_proc(
             });
             0
         }
+        WM_TIMER => {
+            if w_param == WARM_VDD_GUARD_TIMER_ID {
+                let rescue_tick = APP.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut()
+                        && let Some(rt) = guard.as_mut()
+                        && !rt.locked
+                        && !rt.shutting_down
+                        && rt.config.virtual_display_mode_enabled
+                    {
+                        rt.warm_guard_tick = rt.warm_guard_tick.wrapping_add(1);
+                        Some(rt.warm_guard_tick.is_multiple_of(10))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(rescue_windows) = rescue_tick {
+                    enforce_unlocked_warm_vdd_guard(rescue_windows);
+                }
+            }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_DISPLAY_CHANGE, 0, 0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
         WM_APP_DISPLAY_CHANGE => {
-            APP.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
+            let unlocked_vdd = APP.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(rt) = guard.as_mut() else {
+                    return false;
+                };
+                if rt.locked {
                     rt.handle_display_change();
+                    false
+                } else {
+                    !rt.shutting_down && rt.config.virtual_display_mode_enabled
                 }
             });
+            if unlocked_vdd {
+                refresh_warm_vdd_after_display_change();
+                APP.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut()
+                        && let Some(rt) = guard.as_mut()
+                    {
+                        rt.sync_warm_vdd_guard_timer();
+                    }
+                });
+            }
             0
+        }
+        WM_POWERBROADCAST => {
+            if w_param == PBT_APMRESUMEAUTOMATIC as usize
+                || w_param == PBT_APMRESUMESUSPEND as usize
+            {
+                APP.with(|slot| {
+                    if let Some(rt) = slot.borrow_mut().as_mut() {
+                        rt.handle_power_resume(w_param);
+                    }
+                });
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
         }
         WM_APP_SHELL_FLYOUT_CHECK => {
             APP.with(|slot| {
@@ -868,6 +1360,7 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
                     }
                     rt.config.lock_background = bg;
                     rt.sync_main_window();
+                    spawn_backdrop_prewarm(bg);
                     if let Err(err) = save_config(&rt.config_path, &rt.config) {
                         return Some(err);
                     }
@@ -941,15 +1434,14 @@ fn handle_ui_action(hwnd: HWND, action: usize, arg: isize) {
             }
         }
         UI_ACTION_TOGGLE_WIN_L_TAKEOVER => handle_toggle_win_l_takeover(hwnd),
+        UI_ACTION_TOGGLE_VIRTUAL_DISPLAY_MODE => handle_toggle_virtual_display_mode(hwnd),
         UI_ACTION_CHECK_UPDATE => handle_check_update_action(hwnd),
         UI_ACTION_OPEN_REPO => {
             if let Err(err) = open_release_page(PROJECT_REPO_URL) {
                 tray_error_box(hwnd, "打开项目地址失败", &err);
             }
         }
-        UI_ACTION_EXIT => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        UI_ACTION_EXIT => request_exit(hwnd),
         _ => {}
     }
 }
@@ -983,6 +1475,175 @@ fn handle_toggle_win_l_takeover(hwnd: HWND) {
     });
     if let Some((title, err)) = outcome {
         tray_error_box(hwnd, title, &err);
+    }
+}
+
+fn request_exit(hwnd: HWND) {
+    let busy_reason = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(AppRuntime::background_install_busy_reason)
+    });
+    if let Some(msg) = busy_reason {
+        tray_info_box(hwnd, "后台任务进行中", msg);
+        return;
+    }
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn handle_toggle_virtual_display_mode(hwnd: HWND) {
+    let state = APP.with(|slot| {
+        let guard = slot.borrow();
+        let rt = guard.as_ref()?;
+        if rt.locked || rt.dialog_open || rt.vdd_installing {
+            return None;
+        }
+        Some(rt.config.virtual_display_mode_enabled)
+    });
+    let Some(currently_enabled) = state else {
+        return;
+    };
+
+    if currently_enabled {
+        let save_err = APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().as_mut() {
+                rt.config.virtual_display_mode_enabled = false;
+                rt.set_warm_guard_timer(false);
+                rt.sync_main_window();
+                return save_config(&rt.config_path, &rt.config).err();
+            }
+            None
+        });
+        cleanup_legacy_dwm_mode_change_policy();
+        teardown_warm_vdd(false);
+        if let Some(err) = save_err {
+            tray_error_box(hwnd, "保存虚拟屏模式设置失败", &err);
+        }
+        return;
+    }
+
+    let installed = query_mtt_vdd_status().is_installed();
+    APP.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().as_mut() {
+            rt.vdd_driver_ready = installed;
+        }
+    });
+    if installed {
+        cleanup_legacy_dwm_mode_change_policy();
+        let save_err = APP.with(|slot| {
+            if let Some(rt) = slot.borrow_mut().as_mut() {
+                rt.config.virtual_display_mode_enabled = true;
+                rt.schedule_warm_vdd_or_auto_install();
+                rt.sync_main_window();
+                return save_config(&rt.config_path, &rt.config).err();
+            }
+            None
+        });
+        if let Some(err) = save_err {
+            tray_error_box(hwnd, "保存虚拟屏模式设置失败", &err);
+        } else {
+            tray_info_box(
+                hwnd,
+                "已开启虚拟屏扩展模式",
+                "MttVDD 虚拟屏驱动已就绪：\n· 物理显示器点亮时：采用 UIAccess 超级置顶层零切屏覆盖物理屏（开始菜单与通知中心零泄露、零黑屏、零收缩，解锁瞬间原样呈现）；\n· 物理显示器断电/无头连接时：自动挂载 MttVDD 虚拟显示器供远程桌面与 AI CUA 持续工作。",
+            );
+        }
+        return;
+    }
+
+    let confirmed = tray_confirm_box(
+        hwnd,
+        "安装虚拟显示器驱动（MttVDD）",
+        &format!(
+            "虚拟屏扩展模式依赖开源 MIT 驱动 VirtualDrivers/Virtual-Display-Driver（v{MTT_VDD_VERSION}）。\n\n\
+             确认后将执行以下操作：\n\
+             · 从 GitHub 下载官方驱动包与 NefCon 安装工具，并严格校验固定 SHA-256\n\
+             · 将驱动自带的 SignPath 签名证书导入本机受信任发布者（TrustedPublisher）\n\
+             · 注册 Root\\MttVDD 虚拟显示器设备（不改动向日葵 / GameViewer 等现有驱动）\n\n\
+             完成后可随时在安全设置中关闭该模式，或在设备管理器卸载该驱动。"
+        ),
+        "下载并安装",
+        "暂不安装",
+        false,
+    );
+    if !confirmed {
+        return;
+    }
+
+    APP.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().as_mut() {
+            rt.vdd_installing = true;
+            rt.sync_main_window();
+        }
+    });
+    spawn_vdd_driver_install(hwnd, false);
+}
+
+fn handle_vdd_install_done(hwnd: HWND, silent_auto: bool, l_param: LPARAM) {
+    if l_param == 0 {
+        return;
+    }
+    let res = unsafe { *Box::from_raw(l_param as *mut Result<(), String>) };
+    cleanup_legacy_dwm_mode_change_policy();
+    let save_err = APP.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().as_mut() {
+            rt.vdd_installing = false;
+            rt.vdd_driver_ready = res.is_ok() || query_mtt_vdd_status().is_installed();
+            if res.is_ok() {
+                rt.config.virtual_display_mode_enabled = true;
+                let err = save_config(&rt.config_path, &rt.config).err();
+                rt.schedule_warm_vdd_or_auto_install();
+                rt.sync_main_window();
+                return err;
+            }
+            rt.sync_main_window();
+        }
+        None
+    });
+    match res {
+        Ok(()) => {
+            if let Some(err) = save_err {
+                if !silent_auto {
+                    tray_error_box(hwnd, "驱动已安装但保存配置失败", &err);
+                } else {
+                    crate::diag::log(&format!("silent vdd install save_config FAILED: {err}"));
+                }
+            } else if silent_auto {
+                APP.with(|slot| {
+                    if let Some(rt) = slot.borrow().as_ref() {
+                        rt.show_tray_balloon(
+                            "虚拟显示器驱动已自动就绪",
+                            "MttVDD 驱动部署完成（有物理屏时走零切屏超级置顶防窥，无头时自动启用虚拟屏）；如不使用可在安全设置中关闭。",
+                        );
+                    }
+                });
+            } else {
+                tray_info_box(
+                    hwnd,
+                    "虚拟显示器驱动安装完成",
+                    "MttVDD 虚拟显示器驱动已就绪，并已自动开启「虚拟屏扩展模式」。\n\n有物理显示器时全程零切屏（零黑屏、零收缩、解锁原样直出）；无头断电时自动启用虚拟屏兜底。",
+                );
+            }
+        }
+        Err(err) => {
+            crate::diag::log(&format!(
+                "vdd_install_done FAILED silent_auto={silent_auto}: {err}"
+            ));
+            if silent_auto {
+                APP.with(|slot| {
+                    if let Some(rt) = slot.borrow().as_ref() {
+                        rt.show_tray_balloon(
+                            "虚拟屏驱动后台安装未完成",
+                            "可在联网后于 VeilLock 安全设置中重新点击「虚拟屏扩展模式」完成驱动安装。",
+                        );
+                    }
+                });
+            } else {
+                tray_error_box(hwnd, "安装 MttVDD 驱动失败", &err);
+            }
+        }
     }
 }
 
@@ -1106,6 +1767,15 @@ fn handle_kbd_filter_enable_done(hwnd: HWND, l_param: LPARAM) {
 }
 
 fn handle_check_update_action(hwnd: HWND) {
+    let busy_reason = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(AppRuntime::background_install_busy_reason)
+    });
+    if let Some(msg) = busy_reason {
+        tray_info_box(hwnd, "后台任务进行中", msg);
+        return;
+    }
     let can_start = APP.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
             if rt.locked || rt.dialog_open || rt.update_busy {
@@ -1288,6 +1958,22 @@ fn handle_update_download_done(hwnd: HWND, l_param: LPARAM) {
                 false,
             );
             if proceed {
+                let busy_reason = APP.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(AppRuntime::background_install_busy_reason)
+                });
+                if let Some(msg) = busy_reason {
+                    tray_info_box(
+                        hwnd,
+                        "后台任务进行中",
+                        &format!(
+                            "{msg}\n\n更新安装包已下载保存在：\n{}",
+                            downloaded.file_path.display()
+                        ),
+                    );
+                    return;
+                }
                 match launch_installer_for_upgrade(&downloaded.file_path) {
                     Ok(()) => unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -1518,6 +2204,15 @@ fn handle_tray_menu_command(hwnd: HWND, cmd: usize) {
             handle_check_update_action(hwnd);
         }
         MENU_RELAUNCH_ADMIN => {
+            let busy_reason = APP.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(AppRuntime::background_install_busy_reason)
+            });
+            if let Some(msg) = busy_reason {
+                tray_info_box(hwnd, "后台任务进行中", msg);
+                return;
+            }
             if let Err(err) = relaunch_as_admin() {
                 tray_error_box(hwnd, "提权重启失败", &err);
                 return;
@@ -1526,9 +2221,7 @@ fn handle_tray_menu_command(hwnd: HWND, cmd: usize) {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        MENU_EXIT => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        MENU_EXIT => request_exit(hwnd),
         _ => {}
     }
 }
@@ -1653,6 +2346,9 @@ mod tests {
 
     #[test]
     fn enter_lock_and_exit_lock_do_not_panic() {
+        let _serial = crate::input_hook::TEST_HOOK_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::win_util::enable_dpi_awareness();
         let hinstance = unsafe { GetModuleHandleW(null()) };
         let class_name = to_wide("PrivacyCuaLock_TestTrayHost");
@@ -1693,6 +2389,7 @@ mod tests {
 
         let mut cfg = AppConfig::from_new_password("Test1234").unwrap();
         cfg.block_cad_on_lock = false;
+        cfg.virtual_display_mode_enabled = false;
         let mut rt = AppRuntime {
             hwnd,
             config_path: PathBuf::from("temp_unused.txt"),
@@ -1704,16 +2401,25 @@ mod tests {
             shutting_down: false,
             locked: false,
             main_window: None,
+            virtual_display_session: None,
             overlay: None,
             hook: None,
             raw_keyboard: None,
             flyout_guard: None,
+            fg_lock_guard: None,
             flyout_dismiss_state: FlyoutDismissState::default(),
             last_hook_reinstall_ms: 0,
+            last_seen_ll_keydown_seq: 0,
+            pre_lock_foreground: None,
             unlock_state: UnlockState::new(),
             verify_seq: 0,
             verify_in_flight: false,
             kbd_filter_enabling: false,
+            vdd_installing: false,
+            vdd_driver_ready: false,
+            warm_guard_timer_active: false,
+            warm_guard_tick: 0,
+            last_tray_tip: "",
             update_busy: false,
             dialog_open: false,
             menu_open: false,

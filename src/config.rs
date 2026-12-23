@@ -148,6 +148,66 @@ pub struct AppConfig {
     pub hotkey_vk: u32,
     /// 是否接管 Windows `Win+L` 来启动 VeilLock 隐私锁屏（默认关闭）。
     pub win_l_takeover_enabled: bool,
+    /// 是否启用虚拟屏扩展模式：锁屏时将 MttVDD 虚拟屏设为主屏供远程操作，物理屏作为副屏仅显示时钟与密码 UI（安装与新配置默认开启）。
+    pub virtual_display_mode_enabled: bool,
+}
+
+/// 解析安装器记录的虚拟屏扩展模式默认开关：未记录或非 `0` 时一律默认开启（`true`）；仅当用户在安装界面显式取消勾选（写 `0`）时为 `false`。
+pub const fn resolve_installer_vdd_default(reg_dword: Option<u32>) -> bool {
+    !matches!(reg_dword, Some(0))
+}
+
+#[cfg(not(test))]
+fn query_installer_vdd_default() -> bool {
+    use crate::win_util::to_wide;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VeilLock");
+    let name = to_wide("VirtualDisplayModeDefault");
+    let mut hkey: HKEY = null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    } != ERROR_SUCCESS
+    {
+        return true;
+    }
+    let mut vtype = 0u32;
+    let mut data = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            null(),
+            &mut vtype,
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if rc == ERROR_SUCCESS && vtype == REG_DWORD && size == size_of::<u32>() as u32 {
+        resolve_installer_vdd_default(Some(data))
+    } else {
+        true
+    }
+}
+
+#[cfg(test)]
+fn query_installer_vdd_default() -> bool {
+    true
 }
 
 impl AppConfig {
@@ -165,6 +225,7 @@ impl AppConfig {
             hotkey_modifiers: DEFAULT_HOTKEY_MODIFIERS,
             hotkey_vk: DEFAULT_HOTKEY_VK,
             win_l_takeover_enabled: false,
+            virtual_display_mode_enabled: query_installer_vdd_default(),
         })
     }
 
@@ -182,7 +243,7 @@ impl AppConfig {
 
     pub fn serialize(&self) -> String {
         format!(
-            "version={}\niterations={}\nsalt_hex={}\nhash_hex={}\nkeep_awake_while_locked={}\nblock_cad_on_lock={}\nlock_background={}\napp_theme={}\nfollow_system_theme={}\nhotkey_modifiers={}\nhotkey_vk={}\nwin_l_takeover_enabled={}\n",
+            "version={}\niterations={}\nsalt_hex={}\nhash_hex={}\nkeep_awake_while_locked={}\nblock_cad_on_lock={}\nlock_background={}\napp_theme={}\nfollow_system_theme={}\nhotkey_modifiers={}\nhotkey_vk={}\nwin_l_takeover_enabled={}\nvirtual_display_mode_enabled={}\n",
             CONFIG_VERSION,
             self.iterations,
             bytes_to_hex(&self.salt),
@@ -211,6 +272,11 @@ impl AppConfig {
             } else {
                 "false"
             },
+            if self.virtual_display_mode_enabled {
+                "true"
+            } else {
+                "false"
+            },
         )
     }
 
@@ -227,6 +293,7 @@ impl AppConfig {
         let mut hotkey_modifiers = DEFAULT_HOTKEY_MODIFIERS;
         let mut hotkey_vk = DEFAULT_HOTKEY_VK;
         let mut win_l_takeover_enabled = false;
+        let mut virtual_display_mode_enabled = false;
 
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -307,6 +374,17 @@ impl AppConfig {
                         _ => return Err("win_l_takeover_enabled 必须是 true 或 false".to_string()),
                     };
                 }
+                "virtual_display_mode_enabled" => {
+                    virtual_display_mode_enabled = match value {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err(
+                                "virtual_display_mode_enabled 必须是 true 或 false".to_string()
+                            );
+                        }
+                    };
+                }
                 _ => {
                     // 忽略未来扩展字段，保持前向兼容
                 }
@@ -345,6 +423,7 @@ impl AppConfig {
             hotkey_modifiers,
             hotkey_vk,
             win_l_takeover_enabled,
+            virtual_display_mode_enabled,
         })
     }
 }
@@ -419,6 +498,21 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
         return Err(format!("保存配置文件失败: {err}"));
     }
     Ok(())
+}
+
+/// 若配置文件已存在，则原子更新其中的 `virtual_display_mode_enabled` 开关（供安装程序 `--setup-vdd` 联动使用）。
+pub fn set_config_virtual_display_mode_if_exists(
+    path: &Path,
+    enabled: bool,
+) -> Result<bool, String> {
+    let Some(mut cfg) = load_config(path)? else {
+        return Ok(false);
+    };
+    if cfg.virtual_display_mode_enabled != enabled {
+        cfg.virtual_display_mode_enabled = enabled;
+        save_config(path, &cfg)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -502,6 +596,42 @@ mod tests {
         );
         assert!(
             AppConfig::parse(&format!("{legacy_text}win_l_takeover_enabled=invalid\n")).is_err()
+        );
+    }
+
+    #[test]
+    fn virtual_display_mode_defaults_enabled_and_roundtrips_cleanly() {
+        assert!(resolve_installer_vdd_default(None));
+        assert!(resolve_installer_vdd_default(Some(1)));
+        assert!(!resolve_installer_vdd_default(Some(0)));
+
+        let mut cfg = AppConfig::from_new_password("Vdd#2026").unwrap();
+        assert!(cfg.virtual_display_mode_enabled);
+        let parsed_on = AppConfig::parse(&cfg.serialize()).unwrap();
+        assert!(parsed_on.virtual_display_mode_enabled);
+        assert_eq!(parsed_on, cfg);
+
+        cfg.virtual_display_mode_enabled = false;
+        let parsed_off = AppConfig::parse(&cfg.serialize()).unwrap();
+        assert!(!parsed_off.virtual_display_mode_enabled);
+        assert_eq!(parsed_off, cfg);
+
+        let legacy_text: String = cfg
+            .serialize()
+            .lines()
+            .filter(|l| !l.starts_with("virtual_display_mode_enabled="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(
+            !AppConfig::parse(&legacy_text)
+                .unwrap()
+                .virtual_display_mode_enabled
+        );
+        assert!(
+            AppConfig::parse(&format!(
+                "{legacy_text}virtual_display_mode_enabled=invalid\n"
+            ))
+            .is_err()
         );
     }
 

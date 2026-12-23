@@ -7,7 +7,7 @@
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.2"
+  !define APP_VERSION "0.2.0"
 !endif
 !ifndef APP_VERSION_QUAD
   !define APP_VERSION_QUAD "${APP_VERSION}.0"
@@ -174,6 +174,9 @@ Section "${APP_NAME} 核心程序（必选）" SecCore
 
   Call StopRunningVeilLock
 
+  ; 清理旧版遗留的 DWM ForceDisableModeChangeAnimation 注册表项，防止切屏丢弃保留帧引发 2~3s 黑屏
+  DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows\Dwm" "ForceDisableModeChangeAnimation"
+
   SetOutPath "$INSTDIR"
   File "/oname=${APP_EXE}" "${EXE_PATH}"
 
@@ -210,7 +213,7 @@ Section "创建桌面快捷方式" SecDesktop
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
-Section /o "开机自动启动（免 UAC 静默驻留托盘）" SecAutostart
+Section "开机自动启动（免 UAC 静默驻留托盘）" SecAutostart
   DetailPrint "正在配置 Windows 任务计划程序开机自启..."
   nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Create /TN "${AUTOSTART_TASK_NAME}" /SC ONLOGON /RL HIGHEST /TR "\"$INSTDIR\${APP_EXE}\" --minimized" /F'
   Pop $0
@@ -220,7 +223,19 @@ Section /o "开机自动启动（免 UAC 静默驻留托盘）" SecAutostart
   ${EndIf}
 SectionEnd
 
-; 取消勾选即视为用户希望关闭：移除已有的开机自启任务与桌面快捷方式
+Section "虚拟屏扩展模式（自动安装 MttVDD 虚拟显示器驱动）" SecVirtualDisplay
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "VirtualDisplayModeDefault" 1
+  DetailPrint "正在启用虚拟屏扩展模式并自动检测/安装 MttVDD 虚拟显示器驱动..."
+  SetShellVarContext current
+  nsExec::ExecToLog '"$INSTDIR\${APP_EXE}" --setup-vdd --enable'
+  Pop $0
+  SetShellVarContext all
+  ${If} $0 != 0
+    DetailPrint "MttVDD 驱动在线部署暂未完成（状态码 $0），启动 VeilLock 后将在后台自动补装"
+  ${EndIf}
+SectionEnd
+
+; 取消勾选即视为用户希望关闭：同步移除开机自启、桌面快捷方式或关闭虚拟屏扩展模式
 Section "-ApplyUnselectedChoices"
   SetShellVarContext all
   SectionGetFlags ${SecAutostart} $0
@@ -241,9 +256,20 @@ Section "-ApplyUnselectedChoices"
   ${If} $0 == 0
     Delete "$DESKTOP\${APP_NAME}.lnk"
   ${EndIf}
+  SectionGetFlags ${SecVirtualDisplay} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 == 0
+    WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "VirtualDisplayModeDefault" 0
+    DetailPrint "已取消虚拟屏扩展模式，正在同步配置..."
+    SetShellVarContext current
+    nsExec::ExecToStack '"$INSTDIR\${APP_EXE}" --setup-vdd --disable'
+    Pop $0
+    Pop $1
+    SetShellVarContext all
+  ${EndIf}
 SectionEnd
 
-; 覆盖升级时按本机实际状态预设组件勾选：桌面快捷方式存在才勾选，开机自启计划任务存在才勾选
+; 覆盖升级时沿用用户已有状态：仅当用户此前主动关闭了某项时才取消默认勾选
 Function ApplyRememberedComponentChoices
   ${IfNot} ${FileExists} "$DESKTOP\${APP_NAME}.lnk"
     !insertmacro UnselectSection ${SecDesktop}
@@ -251,15 +277,48 @@ Function ApplyRememberedComponentChoices
   nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Query /TN "${AUTOSTART_TASK_NAME}"'
   Pop $0
   Pop $1
-  ${If} $0 == 0
-    !insertmacro SelectSection ${SecAutostart}
+  ${If} $0 != 0
+    !insertmacro UnselectSection ${SecAutostart}
   ${EndIf}
+  ClearErrors
+  ReadRegDWORD $0 HKLM "${UNINSTALL_REG_KEY}" "VirtualDisplayModeDefault"
+  ${IfNot} ${Errors}
+  ${AndIf} $0 == 0
+    !insertmacro UnselectSection ${SecVirtualDisplay}
+  ${EndIf}
+  SetShellVarContext current
+  ${If} ${FileExists} "$LOCALAPPDATA\${APP_NAME}\config.txt"
+    ClearErrors
+    FileOpen $1 "$LOCALAPPDATA\${APP_NAME}\config.txt" r
+    ${IfNot} ${Errors}
+      vdd_cfg_loop:
+        FileRead $1 $2
+        IfErrors vdd_cfg_done
+        ${If} $2 == "virtual_display_mode_enabled=false$\r$\n"
+        ${OrIf} $2 == "virtual_display_mode_enabled=false$\n"
+        ${OrIf} $2 == "virtual_display_mode_enabled=false"
+          !insertmacro UnselectSection ${SecVirtualDisplay}
+          Goto vdd_cfg_done
+        ${EndIf}
+        ${If} $2 == "virtual_display_mode_enabled=true$\r$\n"
+        ${OrIf} $2 == "virtual_display_mode_enabled=true$\n"
+        ${OrIf} $2 == "virtual_display_mode_enabled=true"
+          !insertmacro SelectSection ${SecVirtualDisplay}
+          Goto vdd_cfg_done
+        ${EndIf}
+        Goto vdd_cfg_loop
+      vdd_cfg_done:
+      FileClose $1
+    ${EndIf}
+  ${EndIf}
+  SetShellVarContext all
 FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装 VeilLock 主程序、开始菜单入口并注册系统卸载项（升级时自动保留密码与配置）。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "在桌面创建 VeilLock 快捷方式。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "创建高权限登录计划任务，登录 Windows 后免 UAC 弹窗静默驻留系统托盘。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "默认开启：创建高权限登录计划任务，登录 Windows 后免 UAC 弹窗静默驻留系统托盘（如不使用可在设置中关闭）。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecVirtualDisplay} "默认开启：自动下载并部署开源 MttVDD 虚拟显示器驱动，锁屏时物理屏零系统弹层泄露且远程操控畅通（如不使用可在设置中随时关闭）。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ---------- 卸载逻辑 ----------
@@ -273,6 +332,14 @@ Section "Uninstall"
   SetShellVarContext all
 
   Call un.StopRunningVeilLock
+
+  ; 若存在虚拟屏扩展模式残留显示快照，卸载前先恢复原物理显示拓扑并清理旧版 DWM 注册表项
+  DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows\Dwm" "ForceDisableModeChangeAnimation"
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 skip_restore_display
+    nsExec::ExecToStack '"$INSTDIR\${APP_EXE}" --restore-display'
+    Pop $0
+    Pop $1
+  skip_restore_display:
 
   ; 清理开机自启任务计划
   DetailPrint "正在移除开机自启计划任务..."

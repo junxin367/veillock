@@ -26,6 +26,12 @@ pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 10;
 pub const WM_APP_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 11;
 /// 锁屏期间检测到系统弹层（开始菜单、日历/通知中心、搜索、快捷设置、Alt+Tab 等）可能显示时触发合并检查。
 pub const WM_APP_SHELL_FLYOUT_CHECK: u32 = WM_APP + 12;
+/// 后台安装 MttVDD 虚拟显示器驱动完成后回执：lParam = Box<Result<(), String>> 指针。
+pub const WM_APP_VDD_INSTALL_DONE: u32 = WM_APP + 13;
+/// 虚拟屏切屏完成并返回消息循环后异步触发首轮业务窗口迁移，避免阻塞锁屏首帧键盘响应。
+pub const WM_APP_VDD_MIGRATE_WINDOWS: u32 = WM_APP + 14;
+/// 后台确认 MttVDD 设备就绪后通知主线程执行虚拟屏热备停靠（3->3 零热插拔切屏）。
+pub const WM_APP_VDD_WARM_SYNC: u32 = WM_APP + 15;
 
 pub const UI_ACTION_LOCK_NOW: usize = 1;
 pub const UI_ACTION_CHANGE_PASSWORD: usize = 2;
@@ -40,3 +46,4 @@ pub const UI_ACTION_TOGGLE_AUTOSTART: usize = 10;
 pub const UI_ACTION_CHECK_UPDATE: usize = 11;
 pub const UI_ACTION_TOGGLE_WIN_L_TAKEOVER: usize = 12;
 pub const UI_ACTION_OPEN_REPO: usize = 13;
+pub const UI_ACTION_TOGGLE_VIRTUAL_DISPLAY_MODE: usize = 14;

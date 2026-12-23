@@ -315,7 +315,11 @@ fn http_get_bytes(
     Ok((status_code, body))
 }
 
-fn http_download_to_file(url: &str, dest_path: &Path, max_bytes: usize) -> Result<(), String> {
+pub(crate) fn http_download_to_file(
+    url: &str,
+    dest_path: &Path,
+    max_bytes: usize,
+) -> Result<(), String> {
     let (host, port, path) = parse_trusted_https_url(url)?;
     let session = open_winhttp_session()?;
     let host_w = to_wide(&host);
